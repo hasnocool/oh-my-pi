@@ -1,0 +1,28 @@
+# examples/nvidia-nim-free/config.yml
+# Merge these settings into ~/.omp/agent/config.yml.
+# Do not replace an existing config.yml without merging your current settings.
+
+modelRoles:
+  default: nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b
+  slow: nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b
+  plan: nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b
+  vision: nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b
+  task: nvidia/nvidia/nemotron-3.5-lightning-30b-a3b
+  smol: nvidia/nvidia/nemotron-3.5-bolt-e4b
+  commit: nvidia/nvidia/nemotron-3.5-bolt-e4b
+
+providers:
+  maxInFlightRequests:
+    nvidia: 1
+
+retry:
+  maxRetries: 2
+  baseDelayMs: 1000
+  maxDelayMs: 30000
+  fallbackOn: any
+  fallbackChains:
+    nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b:
+      - nvidia/nvidia/nemotron-3.5-lightning-30b-a3b
+      - nvidia/nvidia/nemotron-3.5-bolt-e4b
+    nvidia/nvidia/nemotron-3.5-lightning-30b-a3b:
+      - nvidia/nvidia/nemotron-3.5-bolt-e4b
