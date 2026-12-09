@@ -1,0 +1,55 @@
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { harnessDir } from "./helpers/t-agent-session-7";
+
+const MODEL_HEALTH_FLUSH_DELAY_MS = 60_000;
+
+describe("AgentStorage model health telemetry", () => {
+	const dbPath = () => harnessDir().join("model-health-agent.db");
+
+	afterEach(() => {
+		vi.useRealTimers();
+		AgentStorage.close();
+	});
+
+	it("batches request and tool outcomes in the existing agent database", async () => {
+		vi.useFakeTimers();
+		const storage = await AgentStorage.open(dbPath());
+		storage.recordModelOutcome("nvidia/nemotron-good", { success: true });
+		storage.recordModelOutcome("nvidia/nemotron-good", { success: false, rateLimited: true });
+		storage.recordModelOutcome("nvidia/nemotron-good", { success: false, contextOverflow: true });
+		storage.recordModelToolOutcome("nvidia/nemotron-good", true);
+		storage.recordModelToolOutcome("nvidia/nemotron-good", false);
+
+		vi.advanceTimersByTime(MODEL_HEALTH_FLUSH_DELAY_MS);
+		const health = storage.getModelHealth().get("nvidia/nemotron-good");
+		expect(health).toMatchObject({
+			requests: 3,
+			successes: 1,
+			failures: 2,
+			rateLimits: 1,
+			contextOverflows: 1,
+			toolCalls: 2,
+			successfulToolCalls: 1,
+			failedToolCalls: 1,
+		});
+		expect(health?.lastSuccessAtMs).toBeGreaterThan(0);
+	});
+
+	it("persists cooldowns across storage reopen and expires them by timestamp", async () => {
+		vi.useFakeTimers();
+		const storage = await AgentStorage.open(dbPath());
+		const expiresAt = Date.now() + 120_000;
+		storage.setModelCooldown("nvidia/glm-flash", expiresAt);
+		expect(storage.getModelCooldown("nvidia/glm-flash")).toBe(expiresAt);
+
+		AgentStorage.close();
+		const reopened = await AgentStorage.open(dbPath());
+		expect(reopened.getModelCooldown("nvidia/glm-flash")).toBe(expiresAt);
+
+		vi.advanceTimersByTime(120_001);
+		expect(reopened.getModelCooldown("nvidia/glm-flash")).toBeUndefined();
+		reopened.clearModelCooldown("nvidia/glm-flash");
+		expect(reopened.getModelCooldown("nvidia/glm-flash")).toBeUndefined();
+	});
+});
