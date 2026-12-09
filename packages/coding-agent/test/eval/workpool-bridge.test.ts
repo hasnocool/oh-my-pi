@@ -169,6 +169,8 @@ describe("workpool shared queue", () => {
 		followUps[1]!.finish();
 		await waitForCondition(() => pool.status().items.queued === 0 && pool.status().items.running === 0, "pool drain");
 		expect(pool.status().items.completed).toBe(5);
+	});
+
 	it("cancels only unstarted shared-queue items when the pool closes", async () => {
 		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [SCOUT], projectAgentsDir: null });
 		const session = makeSession({ "task.maxConcurrency": 1 });
