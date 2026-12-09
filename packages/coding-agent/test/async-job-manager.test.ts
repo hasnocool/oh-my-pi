@@ -147,7 +147,9 @@ describe("AsyncJobManager", () => {
 	test("admits pools round-robin without exceeding the root reservation capacity", async () => {
 		const manager = new AsyncJobManager({ maxRunningJobs: 2, retentionMs: 0 });
 		const labels = ["a1", "a2", "b1", "b2"] as const;
-		const gates = new Map(labels.map(label => [label, Promise.withResolvers<void>()]));
+		const gates = new Map<(typeof labels)[number], PromiseWithResolvers<void>>(
+			labels.map(label => [label, Promise.withResolvers<void>()] as const),
+		);
 		const grants: string[] = [];
 		try {
 			manager.requestWorkSlot("pool-a", "Main", 2, async () => {
