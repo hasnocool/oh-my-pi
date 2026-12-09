@@ -5333,8 +5333,11 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 			options = { ...options, mcpManager: manager, mcpServers: intersectMCPServers(options.mcpServers, servers) };
 		}
 	}
-	const pool = isMainThread() && options.settings ? subagentWorkerPool(options.settings) : undefined;
-	return pool ? runSubprocessPlaced(pool, options, runSubprocessOnThisThread) : runSubprocessOnThisThread(options);
+	const onMain = isMainThread();
+	const pool = onMain && options.settings ? subagentWorkerPool(options.settings) : undefined;
+	if (pool) return runSubprocessPlaced(pool, options, runSubprocessOnThisThread);
+	if (!onMain) return runSubprocessFromWorker(subagentRunRequest(options));
+	return runSubprocessOnThisThread(options);
 }
 
 /** A routed {@link runSubprocess} call as it crosses into a worker. */
