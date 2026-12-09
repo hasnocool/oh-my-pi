@@ -67,6 +67,8 @@ it("discovers endpoint-specific kinds and lets the image listing win chat id col
 	const types = {
 		[chat]: [
 			chatRow("openrouter/auto"),
+			{ ...chatRow("free/provider-model"), pricing: { prompt: "0", completion: "0" } },
+			{ ...chatRow("paid/provider-model"), pricing: { prompt: "0.000001", completion: "0.000002" } },
 			chatRow(collision),
 			chatRow("fallback/modality", { modality: "text+image" }),
 			{
@@ -137,7 +139,10 @@ it("discovers endpoint-specific kinds and lets the image listing win chat id col
 		contextWindow: 32768,
 		maxTokens: null,
 	});
-	expect(get("openrouter/auto")).toMatchObject({ api: "openrouter", input: ["text"] });
+	expect(get("openrouter/auto")).toMatchObject({ api: "openrouter", input: ["text"], pricingStatus: "unknown" });
+	expect(get("free/provider-model")).toMatchObject({ pricingStatus: "free", cost: { input: 0, output: 0 } });
+	expect(get("paid/provider-model")).toMatchObject({ cost: { input: 1, output: 2 } });
+	expect(get("paid/provider-model")).not.toHaveProperty("pricingStatus");
 	expect(get("fallback/modality")?.input).toEqual(["text", "image"]);
 	expect(get("embeddings/not-chat")).toBeUndefined();
 	expect(models?.filter(model => model.id === collision)).toEqual([
