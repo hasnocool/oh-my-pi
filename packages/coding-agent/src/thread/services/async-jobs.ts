@@ -259,8 +259,8 @@ function serveManager(
 			}
 			return manager.requestWorkSlot(poolId, ownerId, poolLimit, onGranted, String(threadId));
 		},
-		cancelWorkSlotRequest: (manager, requestId) => manager.cancelWorkSlotRequest(requestId),
-		releaseWorkSlotReservation: (manager, reservationId) => manager.releaseWorkSlotReservation(reservationId),
+		cancelWorkSlotRequest: (manager, requestId) => manager.cancelWorkSlotRequest(requestId, String(threadId)),
+		releaseWorkSlotReservation: (manager, reservationId) => manager.releaseWorkSlotReservation(reservationId, String(threadId)),
 		onJobsChanged: (manager, listener, ids) =>
 			subscriptions.track(
 				threadId,
