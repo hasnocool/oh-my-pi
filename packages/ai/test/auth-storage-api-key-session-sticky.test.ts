@@ -165,7 +165,7 @@ describe("AuthStorage OpenCode Go API-key session stickiness", () => {
 			current = next;
 		}
 
-		expect(selected).toEqual(new Set(keys));
+		expect([...selected].sort()).toEqual([...keys].sort());
 	});
 
 	test("re-ranks a session whose pin has sat idle past the provider's warm window", async () => {
