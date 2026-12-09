@@ -82,8 +82,21 @@ describe("performance-aware model candidate ranking", () => {
 				build: { runs: 0, passes: 0, failures: 0, lastRunAtMs: null },
 			} }],
 		]);
-		const ranked = rankModelCandidates(candidates.slice(0, 2), performance, health, 5, validation);
+		const qualityCandidates = [
+			{ ...candidates[0]!, pricingStatus: "free" as const },
+			{ ...candidates[1]!, pricingStatus: "fixed" as const },
+		];
+		const ranked = rankModelCandidates(qualityCandidates, performance, health, 5, validation);
 		expect(ranked.map(candidate => candidate.id)).toEqual(["fast-reliable", "slow-unreliable"]);
+	});
+
+	it("prefers an explicitly free model until a paid model has demonstrated better task quality", () => {
+		const qualityCandidates = [
+			{ ...candidates[0]!, pricingStatus: "free" as const },
+			{ ...candidates[1]!, pricingStatus: "fixed" as const },
+		];
+		const ranked = rankModelCandidates(qualityCandidates, performance, health);
+		expect(ranked.map(candidate => candidate.id)).toEqual(["slow-unreliable", "fast-reliable"]);
 	});
 	it("does not mutate the configured candidate array", () => {
 		const original = candidates.map(candidate => candidate.id);
