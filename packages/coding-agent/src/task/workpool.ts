@@ -172,6 +172,7 @@ export class WorkPool {
 		}
 		this.#ensurePoolJob();
 		for (const item of queued) this.#queueDispatch(item);
+		this.#scheduleDispatch();
 		return queued.map(item => item.id);
 	}
 
@@ -239,7 +240,6 @@ export class WorkPool {
 		const queue = this.freshAgents ? this.#freshQueue : this.#pendingQueue;
 		queue.push(item);
 		this.#card("queued", this.name, `[${item.id}] ${item.text}`);
-		this.#scheduleDispatch();
 	}
 
 	#scheduleDispatch(): void {
