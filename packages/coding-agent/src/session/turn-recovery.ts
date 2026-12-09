@@ -34,7 +34,6 @@ import type { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
 
 import type { Settings } from "../config/settings";
-import { cfgRetryPerformanceAwareFallback } from "./settings";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
 import { isEvalStateContext } from "../eval/state";
 import emptyStopRetryTemplate from "../prompts/system/empty-stop-retry.md" with { type: "text" };
@@ -102,6 +101,7 @@ import {
 	cfgRetry,
 	cfgRetryEnabled,
 	cfgRetryModelFallback,
+	cfgRetryPerformanceAwareFallback,
 	cfgRetryUsageAwareFallback,
 	cfgRetryUsageReservePct,
 	cfgRetryUsageReservePolicy,
