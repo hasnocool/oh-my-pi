@@ -740,7 +740,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		if (this.#disposed) return 0;
 		let available = this.#maxRunningJobs - this.#workSlotReservations.size;
 		for (const job of this.#jobs.values()) {
-			if (job.status === "running" && !job.queued) available--;
+			// Cancellation is cooperative: keep the slot until the run promise
+			// settles, not merely until its status changes to "cancelled".
+			const occupying =
+				job.status === "running" || (job.status === "cancelled" && job.endTime === undefined);
+			if (occupying && !job.queued) available--;
 		}
 		return Math.max(0, available);
 	}
