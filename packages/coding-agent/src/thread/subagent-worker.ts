@@ -9,19 +9,16 @@
  * exit, undeliverable message, termination) into exactly one link close plus
  * one `onWorkerExit` per service.
  *
- * {@link SubagentWorkerPool} places each run main places (a top-level spawn, a
- * cold revival) on the main thread or a worker. Workers pay off only once
- * enough subagents run at once: with `n` runs in flight (counting the one being
- * placed) it may use {@link allowedSubagentWorkers}`(n)` of them, none below
- * {@link SUBAGENT_WORKER_THRESHOLD} and one more per doubling, up to
- * `task.workerThreads`. Among the main thread and those worker slots, the run
- * goes where the fewest runs are in flight; resident (idle, kept-alive)
- * sessions keep a worker alive but do not count. A worker starts when a slot
- * is needed and empty, or ahead of a streaming spawn that will need it
- * ({@link prewarmSubagentWorker}), and terminates after `idleMs` with neither
- * runs nor resident sessions. {@link subagentWorkerPool} returns the
- * process-wide pool, or `undefined` when worker mode is off (subagents then run
- * in-process); `task.workerThreads` is read live on every placement.
+ * {@link SubagentWorkerPool} places every top-level subagent run on a worker
+ * thread when worker mode is enabled. With `n` runs in flight, it can use up
+ * to `min(n, task.workerThreads)` workers. New runs fill empty worker slots
+ * first; after the configured cap is reached, the least-loaded worker receives
+ * the next run. The main thread remains responsive for the TUI. Resident
+ * sessions keep their home worker alive but do not count as active runs.
+ * Workers start when needed, or ahead of streaming spawns through
+ * {@link prewarmSubagentWorker}, and terminate after `idleMs` without runs or
+ * resident sessions. `task.workerThreads: 0` disables worker mode and runs
+ * subagents in-process; the setting is read live on every placement.
  */
 import type * as WorkerThreads from "node:worker_threads";
 
@@ -353,12 +350,15 @@ export interface SubagentWorkerPoolOptions {
 	readonly maxWorkers: () => number;
 	/** How long a worker without runs or resident sessions lives on before it terminates; default 60s. */
 	readonly idleMs?: number;
-	/** Concurrency at which the first worker is allowed; default {@link SUBAGENT_WORKER_THRESHOLD}. */
+	/** Number of concurrent subagent runs per worker before the next thread is opened; default 1. */
+	readonly threshold?: number;
 	readonly threshold?: number;
 	/**
-	 * Whether the main thread hosts runs; default true. Tests only: `false` places every run
-	 * on a worker (at least one worker slot), so they can exercise worker routing serially.
+	 * Whether the main/UI thread may host subagent runs; default true for mixed placement.
+	 * Production CLI placement sets false so subagents run on configured workers and the main
+	 * thread stays available for the TUI.
 	 */
+	readonly hostsOnMain?: boolean;
 	readonly hostsOnMain?: boolean;
 	/**
 	 * Options for every spawned worker. Its `warmUp` runs only on workers started ahead of
@@ -397,12 +397,9 @@ export class SubagentWorkerPool {
 	}
 
 	/**
-	 * Place one run now, synchronously, so concurrent placements spread out and never
-	 * over-spawn: among the main thread and the first {@link allowedSubagentWorkers} worker
-	 * slots, the one with the fewest runs in flight, starting a worker for an empty slot.
-	 * Ties go to an existing worker over the main thread (which also drives the TUI), and to
-	 * the main thread over starting a worker. A worker placement's worker may still be
-	 * starting; {@link settle} waits for it.
+	 * Place one run now, synchronously, so concurrent placements spread out without overspawning.
+	 * The pool fills empty worker slots first, then assigns work to the least-loaded worker. A
+	 * worker may still be starting; {@link settle} waits for it.
 	 */
 	place(): SubagentPlacement {
 		if (this.#disposed) throw new Error("Subagent worker pool is disposed");
@@ -445,10 +442,9 @@ export class SubagentWorkerPool {
 	}
 
 	/**
-	 * `expectedSpawns` spawns are imminent (a parent model is streaming the call): when they
-	 * would bring the runs in flight into a bracket whose worker slot is empty, start that
-	 * worker now, warmed, in the background (next macrotask, unref'd), so the placement finds
-	 * it booted; an idle worker those spawns may use gets its idle countdown restarted.
+	 * `expectedSpawns` spawns are imminent (a parent model is streaming the call): prewarm
+	 * enough worker slots for those placements in the background so they do not pay startup
+	 * latency. Existing idle workers that can serve those spawns have their idle countdown reset.
 	 */
 	prewarm(expectedSpawns = 1): void {
 		if (this.#disposed) return;
@@ -573,7 +569,8 @@ let testPool: SubagentWorkerPool | undefined;
 
 /**
  * The process-wide pool when worker mode is on: main thread, `task.workerThreads > 0`,
- * and a CLI worker host (or a pool injected by tests). `undefined` means run subagents in-process.
+ * and a CLI worker host (or an injected test pool). Production placement is worker-only;
+ * `undefined` means worker mode is disabled and subagents run in-process.
  */
 export function subagentWorkerPool(settings: Settings): SubagentWorkerPool | undefined {
 	if (testPool) return testPool;
