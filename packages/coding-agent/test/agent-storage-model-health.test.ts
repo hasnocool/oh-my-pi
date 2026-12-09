@@ -36,6 +36,19 @@ describe("AgentStorage model health telemetry", () => {
 		expect(health?.lastSuccessAtMs).toBeGreaterThan(0);
 	});
 
+	it("decays old reliability samples once a model exceeds the bounded history window", async () => {
+		vi.useFakeTimers();
+		const storage = await AgentStorage.open(dbPath());
+		for (let index = 0; index < 300; index++) {
+			storage.recordModelOutcome("nvidia/nemotron-decay", { success: true });
+		}
+		vi.advanceTimersByTime(MODEL_HEALTH_FLUSH_DELAY_MS);
+		const health = storage.getModelHealth().get("nvidia/nemotron-decay");
+		expect(health?.requests).toBeLessThan(300);
+		expect(health?.requests).toBeGreaterThan(0);
+		expect(health?.successes).toBe(health?.requests);
+	});
+
 	it("persists cooldowns across storage reopen and expires them by timestamp", async () => {
 		vi.useFakeTimers();
 		const storage = await AgentStorage.open(dbPath());
