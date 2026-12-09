@@ -68,9 +68,13 @@ Each session remains sticky to its selected account during normal operation. Whe
 
 The credential selector already supports durable credential IDs, session affinity, round-robin/hash-based initial assignment, independent credential blocks, and API-key rotation. Regression tests cover six distinct NVIDIA logins and a single session rotating through all six stored keys.
 
+Per-credential stream admission is separate from account selection and credential cooldowns. A session keeps its selected account, while the stream limiter allows different stored NVIDIA credentials to serve concurrently and queues overlapping requests for the same credential. Both the provider-wide and credential-wide slots are released on completion, error, or abort.
+
 ## Conservative concurrency, health telemetry and retry policy
 
-The profile sets `providers.maxInFlightRequests.nvidia: 1` so simultaneous main-agent and subagent calls do not immediately compete against the same shared endpoint allowance. The setting is shared across local OMP processes using the same config root. Increase it to `2` only after monitoring real usage and error rates.
+The example sets `providers.maxInFlightRequests.nvidia: 6` and `providers.maxInFlightRequestsPerCredential.nvidia: 1`. This permits up to six NVIDIA streams in total while allowing only one active stream per stored credential row. The account-scoped slot uses the durable credential row ID, never the API key, and is shared across local OMP processes through the existing daemon slot broker. With fewer than six usable stored accounts, the provider-wide ceiling remains six but the per-credential cap still applies.
+
+This profile concurrency assumes the six accounts were enrolled with `omp login nvidia` and that environment/config/runtime API-key overrides are absent. An override has no stored credential ID, so it is governed only by the provider-wide cap. NVIDIA model-specific free endpoint limits can still be lower than these client-side ceilings; reduce the global or per-credential values when provider response headers or 429s show a lower allowance. This is a configurable admission ceiling, not a claim about NVIDIA's published quotas.
 
 The sample adds exact-model fallback chains for the NVIDIA models but deliberately leaves global retry count and backoff settings unchanged, because those settings also affect every other provider. A Super VL failure can walk to GLM Flash, Lightning, MiniMax and then Bolt under the harness's existing retry policy. These are model fallbacks, not a guarantee that a failed task is semantically equivalent on a smaller model; inspect the final result and test tool-call workflows.
 
