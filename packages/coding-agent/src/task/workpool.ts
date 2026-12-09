@@ -298,7 +298,7 @@ export class WorkPool {
 	 * capacity across every pool; this loop only decides which pinned local
 	 * session (an idle agent or a fresh spawn) should receive the next grant.
 	 */
-	async #dispatchPending(): Promise<void> {
+	#dispatchPending(): void {
 		const manager = this.session.asyncJobManager;
 		if (!manager || this.closed) return;
 		while (!this.closed) {
