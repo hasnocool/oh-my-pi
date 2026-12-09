@@ -11,6 +11,8 @@ import type { ModelHealthStats, ModelPerfStats, ModelValidationStats } from "./a
 export interface ModelSelectionCandidate {
 	provider: string;
 	id: string;
+	/** Catalog pricing classification; absent/unknown is never treated as free. */
+	pricingStatus?: "fixed" | "free" | "included" | "variable" | "unknown";
 }
 
 const DEFAULT_MINIMUM_REQUESTS = 5;
@@ -107,12 +109,21 @@ export function rankModelCandidates<T extends ModelSelectionCandidate>(
 				operationalScore * (1 - 0.25 * validationConfidence) +
 				(validation?.passRate ?? 0.5) * (0.25 * validationConfidence);
 			const confidence = sampled ? clamp(requests / (minimumRequests * 4)) : 0;
+			// Explicitly free models get first consideration. Paid, variable, or
+			// unknown-price models carry a modest penalty until deterministic
+			// validation history establishes that the free alternatives are weaker.
+			const pricePenalty =
+				candidate.pricingStatus === "free"
+					? 0
+					: candidate.pricingStatus === "included"
+						? 0.025
+						: 0.12 * (1 - validationConfidence);
 			// A tiny stable prior preserves explicit chain order while evidence is sparse.
 			const configuredOrderPrior = 0.5 + ((candidates.length - index) / candidates.length) * 0.005;
 			return {
 				candidate,
 				index,
-				score: confidence * observedScore + (1 - confidence) * configuredOrderPrior,
+				score: confidence * observedScore + (1 - confidence) * configuredOrderPrior - pricePenalty * confidence,
 			};
 		})
 		.sort((a, b) => b.score - a.score || a.index - b.index)
