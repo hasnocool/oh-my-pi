@@ -18,6 +18,14 @@ export const executorThreadService: ThreadService = {
 	installMain(peer) {
 		// A worker routes follow-ups of sessions homed elsewhere through main.
 		peer.link.handle("runFollowUpTurn", options => runSubagentFollowUpTurn(options));
+		// New runs from every worker re-enter the same process-wide placement policy.
+		// The resulting child session is homed on its selected worker; follow-ups still
+		// return to that worker through runFollowUpTurnOnHome.
+		peer.link.handle("runSubprocessFromWorker", request => {
+			const runHere = (options: typeof request.options) => runSubagentRunRequest({ ...request, options });
+			const pool = existingSubagentWorkerPool();
+			return pool ? runSubprocessPlaced(pool, request.options, runHere, request.rootThresholds) : runHere(request.options);
+		});
 	},
 
 	installWorker(link) {
