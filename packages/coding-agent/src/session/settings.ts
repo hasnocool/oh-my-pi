@@ -957,6 +957,38 @@ export const cfgRetryPerformanceAwareFallback = register({
 	},
 });
 
+/** Rank free-first fallback candidates across providers using catalog pricing and observed quality. */
+export const cfgRetryQualityAwareFallback = register({
+	id: "retry.qualityAwareFallback",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Quality-Aware Cross-Provider Fallback",
+		description: "Rank configured fallback chains across providers. Explicitly free/included models are preferred; deterministic validator outcomes help identify models that actually complete coding tasks. Unknown prices are never assumed free.",
+	},
+});
+
+/** Paid retry fallbacks are opt-in and require a session-tree spend ceiling. */
+export const cfgRetryPaidFallback = register({
+	id: "retry.paidFallback",
+	type: "enum",
+	values: ["disabled", "confirm", "auto"] as const,
+	default: "disabled" as const,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Paid Model Escalation",
+		description: "Disabled: never use paid/unknown-price models as automatic fallbacks. Confirm: require an explicit approval and session.maxCost. Auto: allow configured paid fallbacks only with session.maxCost set; the existing cost gate still enforces the session-tree ceiling.",
+		options: [
+			{ value: "disabled", label: "Disabled", description: "Never automatically escalate to paid or unknown-price models" },
+			{ value: "confirm", label: "Confirm each escalation", description: "Require approval for each paid fallback and a session spend ceiling" },
+			{ value: "auto", label: "Automatic within budget", description: "Allow paid fallback automatically, but only with a session spend ceiling" },
+		],
+	},
+});
+
 export const cfgRetryFallbackOn = register({
 	id: "retry.fallbackOn",
 	type: "enum",
@@ -1104,6 +1136,8 @@ export const cfgRetry = combine({
 	waitForUsageReset: cfgRetryWaitForUsageReset,
 	modelFallback: cfgRetryModelFallback,
 	performanceAwareFallback: cfgRetryPerformanceAwareFallback,
+	qualityAwareFallback: cfgRetryQualityAwareFallback,
+	paidFallback: cfgRetryPaidFallback,
 	fallbackOn: cfgRetryFallbackOn,
 	rateLimitWalksChain: cfgRetryRateLimitWalksChain,
 	usageAwareFallback: cfgRetryUsageAwareFallback,
