@@ -144,6 +144,40 @@ describe("AsyncJobManager", () => {
 		}
 	});
 
+	test("transfers a reservation to its job until that job actually settles", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 0 });
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const registered = Promise.withResolvers<string>();
+		try {
+			manager.requestWorkSlot("pool-job-transfer", "Main", 1, reservationId => {
+				const jobId = manager.register(
+					"task",
+					"reserved-work",
+					async () => {
+						started.resolve();
+						await finish.promise;
+						return "finished";
+					},
+					{ ownerId: "Main", workSlotReservationId: reservationId },
+				);
+				registered.resolve(jobId);
+			});
+			const jobId = await registered.promise;
+			await started.promise;
+			expect(manager.availableSlots).toBe(0);
+			expect(manager.getJob(jobId)).toMatchObject({ status: "running", label: "reserved-work" });
+
+			finish.resolve();
+			await manager.getJob(jobId)!.promise;
+			await waitForCondition(() => manager.availableSlots === 1);
+			expect(manager.getJob(jobId)?.status).toBe("completed");
+		} finally {
+			finish.resolve();
+			await manager.dispose();
+		}
+	});
+
 	test("admits pools round-robin without exceeding the root reservation capacity", async () => {
 		const manager = new AsyncJobManager({ maxRunningJobs: 2, retentionMs: 0 });
 		const labels = ["a1", "a2", "b1", "b2"] as const;
