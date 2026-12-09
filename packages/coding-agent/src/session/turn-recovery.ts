@@ -2688,6 +2688,7 @@ export class TurnRecovery {
 					health,
 					undefined,
 					validation,
+					qualityAware,
 				).map(entry => entry.selector);
 			}
 			for (const selector of candidates) {
