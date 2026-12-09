@@ -2635,15 +2635,48 @@ export class TurnRecovery {
 		}
 		for (const role of this.retryFallbackChainKeys(currentSelector)) {
 			const configuredCandidates = this.findRetryFallbackCandidates(role, currentSelector, undefined, options);
-			const allNvidia = configuredCandidates.every(candidate => candidate.provider === "nvidia");
+			const allNvidia = configuredCandidates.length > 1 && configuredCandidates.every(candidate => candidate.provider === "nvidia");
+			const candidateByIdentity = new Map<string, RetryFallbackSelector>();
+			for (const selector of configuredCandidates) {
+				candidateByIdentity.set(formatRetryFallbackBaseSelector(selector), selector);
+			}
+
+			if (qualityAware) {
+				// The catalog's provider wildcard only ports the current model id;
+				// it does not enumerate a provider's roster. Add a bounded set of
+				// explicitly free, chat-capable catalog models from providers already
+				// supported by this registry. Unknown pricing is never assumed free.
+				const freeProviderIds = ["ollama", "llama.cpp", "lm-studio", "apple", "openrouter", "huggingface", "nvidia"];
+				for (const provider of freeProviderIds) {
+					const freeModels = this.#host.modelRegistry
+						.getProviderModels(provider)
+						.filter(
+							model =>
+								model.pricingStatus === "free" &&
+								model.kind === undefined &&
+								model.supportsTools !== false &&
+								model.input.includes("text") &&
+								(model.contextWindow === null || model.contextWindow >= 4_096) &&
+								!(model.provider === sourceModel?.provider && model.id === sourceModel.id),
+						)
+						.slice(0, 32);
+					for (const model of freeModels) {
+						const raw = formatRetryFallbackSelector(model, this.#host.thinkingLevel());
+						const selector = parseRetryFallbackSelector(raw, this.#host.modelRegistry);
+						if (!selector) continue;
+						candidateByIdentity.set(formatRetryFallbackBaseSelector(selector), selector);
+					}
+				}
+			}
+
+			const candidatesBeforeRanking = [...candidateByIdentity.values()];
 			const shouldRank =
-				configuredCandidates.length > 1 &&
-				((qualityAware && configuredCandidates.length > 1) || (performanceAware && allNvidia));
-			let candidates = configuredCandidates;
+				candidatesBeforeRanking.length > 1 && (qualityAware || (performanceAware && allNvidia));
+			let candidates = candidatesBeforeRanking;
 			if (shouldRank && selectionStorage && performance && health && validation) {
 				// Resolve price classification from the existing catalog/ModelRegistry;
 				// a missing or unknown price is never silently treated as free.
-				const rankedInputs = configuredCandidates.map(selector => {
+				const rankedInputs = candidatesBeforeRanking.map(selector => {
 					const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 					const model = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 					return { selector, provider: selector.provider, id: selector.id, pricingStatus: model?.pricingStatus };
