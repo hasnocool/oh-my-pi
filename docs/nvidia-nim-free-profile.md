@@ -97,7 +97,7 @@ Authenticate each provider through its existing OMP login flow (`omp login zai` 
 
 The example selects `confirm`. The existing session-tree `CostGate` remains the spend meter for parent and subagent calls; no second budget ledger is added. The gate checks accrued provider usage and stops subsequent model calls once the configured ceiling has been reached. **It is not a mathematically strict per-request hard cap:** the cost of the next generation is not known exactly before it finishes, so one in-flight generation can push recorded spend beyond `session.maxCost`. Treat the value as a stop threshold and set it with an adequate margin.
 
-If the current host does not install an interactive paid-fallback confirmer, `confirm` mode will not spend money. This behavior is intentional: the absence of a UI approval surface must never become implicit consent.
+The interactive TUI installs this confirmer using its existing `showHookConfirm` dialog; the active turn waits for the operator's decision, and abort closes the pending approval. Non-interactive hosts (for example, print/background execution) do not have that TUI callback by default, so `confirm` mode fails closed unless the host explicitly installs its own confirmer. The absence of an approval surface must never become implicit consent.
 
 
 ## Conservative concurrency, health telemetry and retry policy
