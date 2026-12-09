@@ -1,6 +1,7 @@
 /**
- * Main-side routing of subagent runs between the main thread and pooled worker threads
- * (served there by `./services/executor`).
+ * Process-wide routing of new subagent runs between the main thread and pooled worker threads
+ * (served there by `./services/executor`). Worker-originated new runs round-trip through main
+ * for placement; live session follow-ups always return to the session's home thread.
  *
  * - {@link runSubprocessPlaced} runs the whole subagent (child session creation,
  *   monitoring, lifecycle finalization) where the pool places it: on this thread or in a
