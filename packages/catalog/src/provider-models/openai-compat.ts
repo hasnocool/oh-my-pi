@@ -2405,7 +2405,9 @@ export function fetchOpenRouterChatModels(
 				...(thinking !== undefined ? { thinking } : {}),
 				input,
 				cost,
-				...(pricingStatus !== undefined ? { pricingStatus } : {}),
+				// The live row owns the tariff; clear a stale bundled status when its
+				// prices prove the model is paid (fixed pricing is represented by undefined).
+				pricingStatus,
 				contextWindow: toPositiveNumber(entry.context_length, baseModel.contextWindow),
 				maxTokens: toPositiveNumber(openRouterMaxCompletionTokens(entry), baseModel.maxTokens),
 				compat: {
