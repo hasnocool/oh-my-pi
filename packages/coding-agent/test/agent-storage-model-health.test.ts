@@ -43,6 +43,8 @@ describe("AgentStorage model health telemetry", () => {
 		storage.setModelCooldown("nvidia/glm-flash", expiresAt);
 		expect(storage.getModelCooldown("nvidia/glm-flash")).toBe(expiresAt);
 
+		// Reopening SQLite uses real timers for its retry/backoff helpers.
+		vi.useRealTimers();
 		AgentStorage.close();
 		const reopened = await AgentStorage.open(dbPath());
 		expect(reopened.getModelCooldown("nvidia/glm-flash")).toBe(expiresAt);
