@@ -54,6 +54,29 @@ export interface ModelOutcomeSample {
 	contextOverflow?: boolean;
 }
 
+/** Deterministic validation surfaces whose outcomes provide task-quality evidence. */
+export type ModelValidationKind = "test" | "typecheck" | "lint" | "build";
+
+export interface ModelValidationSample {
+	kind: ModelValidationKind;
+	passed: boolean;
+}
+
+export interface ModelValidationKindStats {
+	runs: number;
+	passes: number;
+	failures: number;
+	lastRunAtMs: number | null;
+}
+
+export interface ModelValidationStats {
+	runs: number;
+	passes: number;
+	failures: number;
+	passRate: number;
+	byKind: Record<ModelValidationKind, ModelValidationKindStats>;
+}
+
 /** Aggregated request and tool reliability for one provider/model selector. */
 export interface ModelHealthStats {
 	requests: number;
@@ -97,6 +120,22 @@ type ModelHealthInsert =
 			succeeded: boolean;
 			atMs: number;
 	  };
+
+type ModelValidationInsert = {
+	modelKey: string;
+	kind: ModelValidationKind;
+	passed: boolean;
+	atMs: number;
+};
+
+type ModelValidationRow = {
+	model_key: string;
+	validation_kind: string;
+	runs: number;
+	passes: number;
+	failures: number;
+	last_run_at_ms: number;
+};
 
 /** Row shape read from an `omp stats` messages table during backfill. */
 type StatsMessageRow = {
@@ -266,6 +305,8 @@ type AgentConnection = {
 	upsertModelHealthRequest: Statement;
 	upsertModelHealthTool: Statement;
 	listModelHealth: Statement;
+	upsertModelValidation: Statement;
+	listModelValidation: Statement;
 	setModelCooldown: Statement;
 	getModelCooldown: Statement;
 	clearModelCooldown: Statement;
@@ -274,7 +315,7 @@ type AgentConnection = {
 };
 
 /** Current agent.db schema version; bump when schema changes require migration. */
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 10;
 const SQLITE_NOW_EPOCH = "CAST(strftime('%s','now') AS INTEGER)";
 
 /** Singleton instances per database path */
@@ -307,8 +348,12 @@ export interface AgentStorageApi {
 	recordModelOutcome(modelKey: string, sample: ModelOutcomeSample): void;
 	/** Record a completed tool call against the model that issued it. */
 	recordModelToolOutcome(modelKey: string, succeeded: boolean): void;
-	/** Reliability aggregates keyed by "provider/modelId"; awaitable across worker RPC boundaries. */
+	/** Record the result of a deterministic test/typecheck/lint/build run against a model. */
+	recordModelValidationOutcome(modelKey: string, sample: ModelValidationSample): void;
+	/** Request, tool and deterministic validation evidence keyed by "provider/modelId". */
 	getModelHealth(): Promise<Map<string, ModelHealthStats>>;
+	/** Aggregated deterministic validation outcomes, separate from request/tool reliability. */
+	getModelValidationStats(): Promise<Map<string, ModelValidationStats>>;
 	/** Persist the selector's rate-limit cooldown across process restarts. */
 	setModelCooldown(modelKey: string, untilMs: number): void;
 	/** Read a future cooldown, or undefined after it expires; awaitable across worker RPC boundaries. */
@@ -340,6 +385,8 @@ export class AgentStorage implements AgentStorageApi {
 	#perfDrain = new AsyncDrain<ModelPerfInsert>(MODEL_PERF_FLUSH_DELAY_MS, { unref: true });
 	/** Request/tool health writes share the existing agent.db and are batched off the turn hot path. */
 	#healthDrain = new AsyncDrain<ModelHealthInsert>(MODEL_PERF_FLUSH_DELAY_MS, { unref: true });
+	/** Deterministic validator outcomes are batched separately from request/tool reliability. */
+	#validationDrain = new AsyncDrain<ModelValidationInsert>(MODEL_PERF_FLUSH_DELAY_MS, { unref: true });
 	#closing = false;
 
 	private constructor(dbPath: string) {
@@ -444,6 +491,18 @@ ON CONFLICT(model_key) DO UPDATE SET
 				listModelHealth: prepare(
 					"SELECT model_key, requests, successes, failures, rate_limits, context_overflows, tool_calls, successful_tool_calls, failed_tool_calls, cooldown_until_ms, last_success_at_ms FROM model_health WHERE model_key IS NOT NULL",
 				),
+				upsertModelValidation: prepare(
+					`INSERT INTO model_validation (model_key, validation_kind, runs, passes, failures, last_run_at_ms)
+						VALUES (?1, ?2, 1, ?3, ?4, ?5)
+						ON CONFLICT(model_key, validation_kind) DO UPDATE SET
+						runs = (CASE WHEN model_validation.runs >= ${MODEL_PERF_DECAY_AT} THEN model_validation.runs * 0.5 ELSE model_validation.runs END) + 1,
+						passes = (CASE WHEN model_validation.runs >= ${MODEL_PERF_DECAY_AT} THEN model_validation.passes * 0.5 ELSE model_validation.passes END) + excluded.passes,
+						failures = (CASE WHEN model_validation.runs >= ${MODEL_PERF_DECAY_AT} THEN model_validation.failures * 0.5 ELSE model_validation.failures END) + excluded.failures,
+						last_run_at_ms = MAX(model_validation.last_run_at_ms, excluded.last_run_at_ms)`,
+				),
+				listModelValidation: prepare(
+					"SELECT model_key, validation_kind, runs, passes, failures, last_run_at_ms FROM model_validation",
+				),
 				setModelCooldown: prepare(
 					`INSERT INTO model_health (model_key, cooldown_until_ms, updated_at_ms)
 						VALUES (?1, ?2, ?3)
@@ -539,6 +598,17 @@ CREATE TABLE IF NOT EXISTS model_health (
 	last_success_at_ms INTEGER NOT NULL DEFAULT 0,
 	updated_at_ms INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS model_validation (
+	model_key TEXT NOT NULL,
+	validation_kind TEXT NOT NULL,
+	runs REAL NOT NULL DEFAULT 0,
+	passes REAL NOT NULL DEFAULT 0,
+	failures REAL NOT NULL DEFAULT 0,
+	last_run_at_ms INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (model_key, validation_kind)
+);
+CREATE INDEX IF NOT EXISTS idx_model_validation_last_run ON model_validation(last_run_at_ms);
 
 CREATE TABLE IF NOT EXISTS command_usage (
 	name TEXT PRIMARY KEY,
@@ -809,6 +879,7 @@ FROM model_usage_legacy
 		if (sqliteFileIdentity(this.#dbPath) === this.#active.identity) {
 			void this.#perfDrain.flush();
 			void this.#healthDrain.flush();
+			void this.#validationDrain.flush();
 		}
 		this.#detach(true);
 	}
@@ -1075,6 +1146,75 @@ FROM model_usage_legacy
 		} catch (error) {
 			logger.warn("AgentStorage failed to persist model health", { error: String(error) });
 		}
+	}
+
+	/** Record one deterministic validator outcome without storing commands, output, or repository contents. */
+	recordModelValidationOutcome(modelKey: string, sample: ModelValidationSample): void {
+		if (!modelKey || !["test", "typecheck", "lint", "build"].includes(sample.kind)) return;
+		void this.#validationDrain.push(
+			{ modelKey, kind: sample.kind, passed: sample.passed === true, atMs: Date.now() },
+			rows => this.#flushModelValidation(rows),
+		);
+	}
+
+	#flushModelValidation(rows: ModelValidationInsert[]): void {
+		try {
+			this.#db.transaction((batch: ModelValidationInsert[]) => {
+				for (const row of batch) {
+					this.#connection.upsertModelValidation.run(
+						row.modelKey,
+						row.kind,
+						row.passed ? 1 : 0,
+						row.passed ? 0 : 1,
+						row.atMs,
+					);
+				}
+			})(rows);
+		} catch (error) {
+			logger.warn("AgentStorage failed to persist model validation", { error: String(error) });
+		}
+	}
+
+	/** Reads deterministic validation results separately from API availability and tool-call success. */
+	async getModelValidationStats(): Promise<Map<string, ModelValidationStats>> {
+		void this.#validationDrain.flush();
+		const result = new Map<string, ModelValidationStats>();
+		try {
+			for (const key of ["test", "typecheck", "lint", "build"] as const) {
+				// Every model has at most one aggregate row per validator kind.
+				void key;
+			}
+			for (const row of this.#connection.listModelValidation.all() as ModelValidationRow[]) {
+				if (!["test", "typecheck", "lint", "build"].includes(row.validation_kind)) continue;
+				const kind = row.validation_kind as ModelValidationKind;
+				let stats = result.get(row.model_key);
+				if (!stats) {
+					const empty = (): ModelValidationKindStats => ({ runs: 0, passes: 0, failures: 0, lastRunAtMs: null });
+					stats = {
+						runs: 0,
+						passes: 0,
+						failures: 0,
+						passRate: 0.5,
+						byKind: { test: empty(), typecheck: empty(), lint: empty(), build: empty() },
+					};
+					result.set(row.model_key, stats);
+				}
+				const bucket = stats.byKind[kind];
+				bucket.runs = row.runs;
+				bucket.passes = row.passes;
+				bucket.failures = row.failures;
+				bucket.lastRunAtMs = row.last_run_at_ms > 0 ? row.last_run_at_ms : null;
+				stats.runs += row.runs;
+				stats.passes += row.passes;
+				stats.failures += row.failures;
+			}
+			for (const stats of result.values()) {
+				stats.passRate = stats.runs > 0 ? stats.passes / stats.runs : 0.5;
+			}
+		} catch (error) {
+			logger.warn("AgentStorage failed to read model validation", { error: String(error) });
+		}
+		return result;
 	}
 
 	/**
