@@ -5057,15 +5057,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// terminal frame. Keep the latest update for future focus rebuilds;
 			// logical session transitions clear the cache.
 			this.#activeToolExecutionUpdates.set(event.toolCallId, event);
-			if (isSettledJobFrame(event.partialResult.details) && this.#runningJobCalls.delete(event.toolCallId)) {
-				this.#recordJobResult(event);
+			if (isSettledJobFrame(event.partialResult.details)) {
+				const modelKey = this.#toolCallModels.get(event.toolCallId);
+				if (modelKey) {
+					this.#toolCallModels.delete(event.toolCallId);
+					this.settings.getStorage()?.recordModelToolOutcome(modelKey, !event.partialResult.isError);
+				}
+				if (this.#runningJobCalls.delete(event.toolCallId)) this.#recordJobResult(event);
 			}
 		} else if (event.type === "tool_execution_end") {
-			const modelKey = this.#toolCallModels.get(event.toolCallId);
-			this.#toolCallModels.delete(event.toolCallId);
-			// A background job's initial "running" frame is not its final outcome.
-			if (modelKey && asyncJobState(event.result.details) !== "running") {
-				this.settings.getStorage()?.recordModelToolOutcome(modelKey, !event.result.isError);
+			const jobIsRunning = asyncJobState(event.result.details) === "running";
+			// Keep attribution until a returned background job publishes its terminal frame.
+			if (!jobIsRunning) {
+				const modelKey = this.#toolCallModels.get(event.toolCallId);
+				this.#toolCallModels.delete(event.toolCallId);
+				if (modelKey) this.settings.getStorage()?.recordModelToolOutcome(modelKey, !event.result.isError);
 			}
 			const frame = this.#activeToolExecutionUpdates.get(event.toolCallId);
 			this.#activeToolExecutionUpdates.delete(event.toolCallId);
