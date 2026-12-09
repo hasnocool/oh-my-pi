@@ -150,45 +150,39 @@ describe("SubagentWorker", () => {
 });
 
 describe("allowedSubagentWorkers", () => {
-	it("allows no worker through 8 concurrent runs, then one more per doubling up to the cap", () => {
-		const inFlight = [8, 9, 17, 18, 35, 36, 71, 72, 144];
-		expect(inFlight.map(n => allowedSubagentWorkers(n, 4))).toEqual([0, 1, 1, 2, 2, 3, 3, 4, 4]);
-		expect(inFlight.map(n => allowedSubagentWorkers(n, 1))).toEqual([0, 1, 1, 1, 1, 1, 1, 1, 1]);
-		expect(inFlight.map(n => allowedSubagentWorkers(n, 0))).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0]);
+	it("opens one worker per concurrent run until the configured cap", () => {
+		const inFlight = [0, 1, 2, 3, 4, 8, 9];
+		expect(inFlight.map(n => allowedSubagentWorkers(n, 4))).toEqual([0, 1, 2, 3, 4, 4, 4]);
+		expect(inFlight.map(n => allowedSubagentWorkers(n, 1))).toEqual([0, 1, 1, 1, 1, 1, 1]);
+		expect(inFlight.map(n => allowedSubagentWorkers(n, 0))).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0].slice(0, inFlight.length));
+	});
+
+	it("supports a higher runs-per-worker threshold when explicitly configured", () => {
+		expect([1, 2, 3, 4, 5, 6, 9].map(n => allowedSubagentWorkers(n, 4, 3))).toEqual([
+			0, 0, 1, 1, 1, 2, 3,
+		]);
 	});
 });
 
 describe("SubagentWorkerPool", () => {
-	it("keeps 8 concurrent runs on main, balances runs 9–17 over main and one worker, and adds a second at 18", async () => {
-		const pool = startPool(4);
+	it("keeps each configured worker busy before sharing new runs across the least-loaded workers", async () => {
+		const pool = workerOnlyPool(4);
 		const placements = Array.from({ length: 8 }, () => pool.place());
-		expect(placements.every(placement => placement.worker === undefined)).toBe(true);
-		expect(pool.mainRuns).toBe(8);
+		const workers = pool.workers();
+		expect(placements.every(placement => placement.worker !== undefined)).toBe(true);
+		expect(workers).toHaveLength(4);
+		await Promise.all(workers.map(worker => worker.ready));
+		expect(workers.map(worker => worker.runs)).toEqual([2, 2, 2, 2]);
+		expect(pool.mainRuns).toBe(0);
 
-		placements.push(pool.place());
-		const [first] = pool.workers();
-		if (!first) throw new Error("the 9th run started no worker");
-		expect(placements[8]?.worker).toBe(first);
-		// The worker catches up and wins the tie, keeping the TUI thread free.
-		for (let i = 0; i < 8; i++) placements.push(pool.place());
-		expect(placements.slice(9).every(placement => placement.worker === first)).toBe(true);
-		expect([pool.mainRuns, first.runs]).toEqual([8, 9]);
-		placements[0]?.release();
-		const onMain = pool.place();
-		expect(onMain.worker).toBeUndefined();
-		placements[0] = onMain;
+		const extra = Array.from({ length: 4 }, () => pool.place());
+		expect(extra.map(placement => placement.worker)).toEqual(workers);
+		expect(workers.map(worker => worker.runs)).toEqual([3, 3, 3, 3]);
+		expect(pool.runsInFlight).toBe(12);
 
-		placements.push(pool.place());
-		const second = pool.workers()[1];
-		expect(second).toBeDefined();
-		expect(placements[17]?.worker).toBe(second);
-		expect(pool.runsInFlight).toBe(18);
-
-		for (const placement of placements) placement.release();
+		for (const placement of [...placements, ...extra]) placement.release();
 		expect(pool.runsInFlight).toBe(0);
-		// Released runs keep their (now idle) workers until the idle countdown ends them.
-		expect(pool.workers()).toHaveLength(2);
-		await Promise.all(pool.workers().map(worker => worker.ready));
+		expect(pool.workers()).toHaveLength(4);
 	});
 
 	it("counts main-thread runs that bypass placement toward the balance", () => {
@@ -202,19 +196,15 @@ describe("SubagentWorkerPool", () => {
 		placed.release();
 	});
 
-	it("starts a worker on prewarm only when the coming spawns reach a worker bracket", async () => {
-		const pool = startPool(4);
-		pool.prewarm(8);
+	it("prewarms exactly the worker threads needed by imminent spawns", async () => {
+		const pool = workerOnlyPool(4);
+		pool.prewarm(4);
 		await nextImmediate();
-		expect(pool.workers()).toEqual([]);
-		pool.prewarm(9);
-		await nextImmediate();
-		const [prewarmed] = pool.workers();
-		if (!prewarmed) throw new Error("prewarm for 9 spawns started no worker");
-		await prewarmed.ready;
-		const placements = Array.from({ length: 9 }, () => pool.place());
-		expect(placements.slice(0, 8).every(placement => placement.worker === undefined)).toBe(true);
-		expect(placements[8]?.worker).toBe(prewarmed);
+		const prewarmed = pool.workers();
+		expect(prewarmed).toHaveLength(4);
+		await Promise.all(prewarmed.map(worker => worker.ready));
+		const placements = Array.from({ length: 4 }, () => pool.place());
+		expect(placements.map(placement => placement.worker)).toEqual(prewarmed);
 		for (const placement of placements) placement.release();
 	});
 
