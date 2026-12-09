@@ -6,6 +6,7 @@ import { runEvalWorkpool } from "../../src/eval/workpool-bridge";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import * as discovery from "../../src/task/discovery";
 import * as structured from "../../src/task/structured-subagent";
+import * as executor from "../../src/task/executor";
 import type { AgentDefinition } from "../../src/task/types";
 import { WorkPoolRegistry } from "../../src/task/workpool";
 import type { ToolSession } from "../../src/tools";
@@ -18,6 +19,14 @@ const SCOUT: AgentDefinition = {
 };
 
 const managers = new Set<AsyncJobManager>();
+
+async function waitForCondition(predicate: () => boolean, label: string): Promise<void> {
+	const deadline = Date.now() + 5_000;
+	while (!predicate()) {
+		if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label}`);
+		await new Promise(resolve => setTimeout(resolve, 2));
+	}
+}
 
 function makeSession(settings: Record<string, unknown> = {}): ToolSession {
 	const manager = new AsyncJobManager({ retentionMs: 0 });
@@ -81,6 +90,85 @@ describe("runEvalWorkpool", () => {
 		await expect(runEvalWorkpool({ op: "wait", name: "scout-pool" }, { session })).rejects.toThrow(
 			'unknown workpool operation "wait"',
 		);
+	});
+});
+
+describe("workpool shared queue", () => {
+	it("lets each idle agent claim pending work from the shared queue", async () => {
+		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [SCOUT], projectAgentsDir: null });
+		const session = makeSession({ "task.maxConcurrency": 2 });
+		await runEvalWorkpool(
+			{ op: "create", name: "shared-queue", agent: "scout", freshAgents: false },
+			{ session },
+		);
+		const pool = WorkPoolRegistry.global().get("Main", "shared-queue");
+		if (!pool) throw new Error("workpool was not registered");
+
+		let nextAgent = 0;
+		vi.spyOn(structured, "reserveStructuredSubagentId").mockImplementation(async () => `PoolWorker${++nextAgent}`);
+		const makeResult = (id: string) => ({
+			index: 0,
+			id,
+			agent: "scout",
+			agentSource: "bundled",
+			task: "shared queue test",
+			exitCode: 0,
+			output: "ok",
+			truncated: false,
+			durationMs: 1,
+			tokens: 0,
+			requests: 0,
+		}) as never;
+
+		const firstRuns: Array<{ id: string; finish: () => void }> = [];
+		vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async request => {
+			const id = request.identity?.id;
+			if (!id) throw new Error("workpool did not reserve an agent id");
+			const pending = Promise.withResolvers<unknown>();
+			firstRuns.push({ id, finish: () => pending.resolve({ result: makeResult(id) }) });
+			AgentRegistry.global().register({
+				id,
+				displayName: id,
+				kind: "sub",
+				parentId: "Main",
+				parentSessionKey: "workpool-test",
+				status: "idle",
+				session: { setWorkPoolYieldItems: async () => {} },
+			} as never);
+			return (await pending.promise) as never;
+		});
+
+		const followUps: Array<{ id: string; finish: () => void }> = [];
+		vi.spyOn(executor, "runSubagentFollowUpTurn").mockImplementation(async options => {
+			const pending = Promise.withResolvers<unknown>();
+			followUps.push({ id: options.id, finish: () => pending.resolve(makeResult(options.id)) });
+			return (await pending.promise) as never;
+		});
+
+		await runEvalWorkpool(
+			{ op: "push", name: "shared-queue", items: ["one", "two", "three", "four", "five"] },
+			{ session },
+		);
+		await waitForCondition(() => firstRuns.length === 2, "two initial worker turns");
+		const first = firstRuns[0]!;
+		const second = firstRuns[1]!;
+
+		// The first finisher can claim only its share; the remaining item stays available
+		// for the second pinned session even though both agents were started together.
+		first.finish();
+		await waitForCondition(() => followUps.length === 1, "first agent to steal a shared batch");
+		expect(followUps[0]?.id).toBe(first.id);
+		expect(pool.batches[2]?.items).toHaveLength(2);
+
+		second.finish();
+		await waitForCondition(() => followUps.length === 2, "second idle agent to claim remaining work");
+		expect(followUps[1]?.id).toBe(second.id);
+		expect(pool.batches[3]?.items).toHaveLength(1);
+
+		followUps[0]!.finish();
+		followUps[1]!.finish();
+		await waitForCondition(() => pool.status().items.queued === 0 && pool.status().items.running === 0, "pool drain");
+		expect(pool.status().items.completed).toBe(5);
 	});
 });
 
