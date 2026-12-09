@@ -95,7 +95,16 @@ describe("performance-aware model candidate ranking", () => {
 			{ ...candidates[0]!, pricingStatus: "free" as const },
 			{ ...candidates[1]!, pricingStatus: "fixed" as const },
 		];
-		const ranked = rankModelCandidates(qualityCandidates, performance, health);
+		const ranked = rankModelCandidates(qualityCandidates, performance, health, 5, undefined, true);
+		expect(ranked.map(candidate => candidate.id)).toEqual(["slow-unreliable", "fast-reliable"]);
+	});
+
+	it("prefers explicitly free candidates before either has request samples", () => {
+		const qualityCandidates = [
+			{ ...candidates[1]!, pricingStatus: "fixed" as const },
+			{ ...candidates[0]!, pricingStatus: "free" as const },
+		];
+		const ranked = rankModelCandidates(qualityCandidates, new Map(), new Map(), 5, undefined, true);
 		expect(ranked.map(candidate => candidate.id)).toEqual(["slow-unreliable", "fast-reliable"]);
 	});
 	it("allows a paid model to outrank a free model after repeated free validation failures", () => {
@@ -114,7 +123,7 @@ describe("performance-aware model candidate ranking", () => {
 				},
 			}],
 		]);
-		const ranked = rankModelCandidates(qualityCandidates, performance, health, 5, failedFreeValidation);
+		const ranked = rankModelCandidates(qualityCandidates, new Map(), new Map(), 5, failedFreeValidation, true);
 		expect(ranked.map(candidate => candidate.id)).toEqual(["fast-reliable", "slow-unreliable"]);
 	});
 
