@@ -16,6 +16,8 @@ providers:
     nvidia: 1
 
 retry:
+  # Rank NVIDIA fallback candidates using observed reliability and speed after enough samples.
+  performanceAwareFallback: true
   # This model-specific routing does not change global retry/backoff policy.
   fallbackChains:
     nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b:
