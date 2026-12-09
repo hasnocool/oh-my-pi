@@ -5349,9 +5349,12 @@ export interface SubagentRunRequest {
 }
 
 /** Package `options` for a worker, carrying what the settings' symbol tag holds explicitly. */
-export function subagentRunRequest(options: ExecutorOptions): SubagentRunRequest {
+export function subagentRunRequest(
+	options: ExecutorOptions,
+	rootThresholds?: RootCompactionThresholds,
+): SubagentRunRequest {
 	const settings: SubagentChainSettings | undefined = options.settings;
-	return { options, rootThresholds: settings?.[kRootCompactionThresholds] };
+	return { options, rootThresholds: rootThresholds ?? settings?.[kRootCompactionThresholds] };
 }
 
 /** Worker entry of a routed run: re-tag the settings mirror, then run here. */
