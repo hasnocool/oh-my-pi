@@ -2584,8 +2584,15 @@ export class TurnRecovery {
 			sourceModel.id === latestAssistant.model;
 		const performanceAware = cfgRetryPerformanceAwareFallback.get(this.#host.settings);
 		const selectionStorage = performanceAware ? this.#host.settings.getStorage() : undefined;
-		const performance = selectionStorage?.getModelPerf();
-		const health = selectionStorage?.getModelHealth();
+		let performance: ReturnType<NonNullable<typeof selectionStorage>["getModelPerf"]> | undefined;
+		let health: Awaited<ReturnType<NonNullable<typeof selectionStorage>["getModelHealth"]>> | undefined;
+		if (selectionStorage) {
+			// Health lookup crosses an asynchronous worker RPC; do not synchronously block the worker.
+			[performance, health] = await Promise.all([
+				Promise.resolve(selectionStorage.getModelPerf()),
+				selectionStorage.getModelHealth(),
+			]);
+		}
 		for (const role of this.retryFallbackChainKeys(currentSelector)) {
 			const configuredCandidates = this.findRetryFallbackCandidates(role, currentSelector, undefined, options);
 			// Do not reorder cross-provider or non-NVIDIA chains. The NVIDIA free-endpoint
