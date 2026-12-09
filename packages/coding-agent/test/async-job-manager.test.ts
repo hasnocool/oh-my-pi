@@ -96,6 +96,51 @@ describe("AsyncJobManager", () => {
 		vi.restoreAllMocks();
 	});
 
+	test("auto-releases a root work-slot reservation when its callback does not consume it", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 0 });
+		const granted = Promise.withResolvers<string>();
+		try {
+			manager.requestWorkSlot("pool-unused", "Main", 1, reservationId => {
+				granted.resolve(reservationId);
+			});
+			const reservationId = await granted.promise;
+			expect(reservationId).toBe("work-slot-reservation-1");
+			await waitForCondition(() => manager.availableSlots === 1);
+			expect(manager.availableSlots).toBe(1);
+		} finally {
+			await manager.dispose();
+		}
+	});
+
+	test("drops pending work-slot requests when their owner worker exits", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 0 });
+		const blocker = Promise.withResolvers<void>();
+		let callbackCalled = false;
+		try {
+			const blockerId = manager.register("task", "worker-exit-blocker", async () => {
+				await blocker.promise;
+				return "released";
+			});
+			manager.requestWorkSlot(
+				"pool-worker-exit",
+				"Main",
+				1,
+				() => {
+					callbackCalled = true;
+				},
+				"worker-exit",
+			);
+			manager.cancelWorkSlotsForOwner("worker-exit");
+			blocker.resolve();
+			await manager.getJob(blockerId)!.promise;
+			await waitForCondition(() => manager.availableSlots === 1);
+			expect(callbackCalled).toBe(false);
+		} finally {
+			blocker.resolve();
+			await manager.dispose();
+		}
+	});
+
 	test("forwards progress, swallows progress callback errors, and delivers completion", async () => {
 		const progressEvents: Array<{ text: string; details?: Record<string, unknown> }> = [];
 		const { manager, completions } = recordingManager();
