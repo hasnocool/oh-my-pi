@@ -351,6 +351,7 @@ export class WorkPool {
 			return;
 		}
 		request.reservationId = reservationId;
+		let reservedAgent = request.agent;
 		try {
 			if (this.closed || request.items.some(item => item.status !== "queued")) {
 				manager.releaseWorkSlotReservation(reservationId);
@@ -358,8 +359,11 @@ export class WorkPool {
 			}
 			// A session may have become idle while this request waited in the root
 			// queue. Prefer that pinned session over creating another one.
-			const idle = request.agent ?? (this.freshAgents ? undefined : this.#leastLoadedIdle());
+			const idle =
+				(request.agent?.state === "idle" ? request.agent : undefined) ??
+				(this.freshAgents ? undefined : this.#leastLoadedIdle());
 			if (idle) {
+				reservedAgent = idle;
 				this.#reservedAgents.add(idle.id);
 				this.#drain(idle, request.items, reservationId);
 			} else {
@@ -370,7 +374,7 @@ export class WorkPool {
 			for (const item of request.items) this.#failItem(item, error);
 		} finally {
 			this.#dispatchRequests.delete(requestId);
-			if (request.agent) this.#reservedAgents.delete(request.agent.id);
+			if (reservedAgent) this.#reservedAgents.delete(reservedAgent.id);
 			this.#scheduleDispatch();
 		}
 	}
