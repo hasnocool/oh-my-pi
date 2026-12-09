@@ -116,17 +116,19 @@ export function rankModelCandidates<T extends ModelSelectionCandidate>(
 			};
 		})
 		.sort((a, b) => {
-			// Response speed/reliability never proves intelligence. Without at
-			// least three deterministic validator outcomes for BOTH models, prefer
-			// the cheaper tier and retain configured order within it. Once both
-			// have task-quality evidence, a clearly better validation pass rate
-			// may justify spending on a paid model.
-			if (a.validationReady && b.validationReady) {
+			// Response speed/reliability never proves intelligence. A candidate
+			// with no validation history starts at a neutral 50% quality prior.
+			// Once any candidate has >=3 validator observations, a materially
+			// stronger measured alternative may win even when its tier costs more:
+			// this is how repeated free-model test failures can justify paid
+			// escalation without rewarding an unmeasured paid model by default.
+			if (a.validationReady || b.validationReady) {
 				const qualityDelta = b.qualityScore - a.qualityScore;
 				if (Math.abs(qualityDelta) >= 0.025) return qualityDelta;
-			} else if (a.priceTier !== b.priceTier) {
-				return a.priceTier - b.priceTier;
 			}
+			// Without decisive validation evidence, choose the cheaper tier and
+			// preserve configured order/operational ranking within that tier.
+			if (a.priceTier !== b.priceTier) return a.priceTier - b.priceTier;
 			return b.score - a.score || a.index - b.index;
 		})
 		.map(entry => entry.candidate);
