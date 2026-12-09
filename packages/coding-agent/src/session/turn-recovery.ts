@@ -102,9 +102,12 @@ import {
 	cfgRetryEnabled,
 	cfgRetryModelFallback,
 	cfgRetryPerformanceAwareFallback,
+	cfgRetryQualityAwareFallback,
+	cfgRetryPaidFallback,
 	cfgRetryUsageAwareFallback,
 	cfgRetryUsageReservePct,
 	cfgRetryUsageReservePolicy,
+	cfgSessionMaxCost,
 } from "./settings";
 
 const UNEXPECTED_STOP_MAX_RETRIES = 3;
@@ -335,6 +338,8 @@ export interface TurnRecoveryHost {
 	 * the judge path need not provide it.
 	 */
 	unexpectedStopAbortSignal?(): AbortSignal;
+	/** Interactive approval surface for paid model fallback; absent in non-interactive hosts. */
+	usageFallbackConfirmer?(): UsageFallbackConfirmer | undefined;
 	sessionId(): string;
 	emitSessionEvent(event: AgentSessionEvent, options?: { detachExtensions?: boolean }): Promise<void>;
 	scheduleAgentContinue(options: {
@@ -2298,6 +2303,7 @@ export class TurnRecovery {
 					from: currentSelector,
 					to: fallback.selector.raw,
 					remainingPercent: remainingFraction === undefined ? undefined : Math.max(0, remainingFraction * 100),
+					reason: "usage-reserve",
 				},
 				signal,
 			);
@@ -2459,6 +2465,37 @@ export class TurnRecovery {
 			throw new Error(`Retry fallback model not found: ${selector.raw}`);
 		}
 		if (cfgOffline.get(this.#host.settings) && candidate.provider !== this.#host.model()?.provider) return false;
+
+		// Paid and unknown-price candidates are never automatic defaults. They
+		// require an explicit policy, a session-tree maxCost ceiling, and (for
+		// confirm mode) an interactive approval before any model change occurs.
+		const paidOrUnknownPrice = candidate.pricingStatus !== "free" && candidate.pricingStatus !== "included";
+		if (paidOrUnknownPrice) {
+			const paidPolicy = cfgRetryPaidFallback.get(this.#host.settings);
+			const budgetUsd = cfgSessionMaxCost.get(this.#host.settings);
+			if (paidPolicy === "disabled" || budgetUsd === undefined || !(budgetUsd > 0)) return false;
+			if (paidPolicy === "confirm") {
+				const confirmer = this.#host.usageFallbackConfirmer?.();
+				const approvalSignal = options.signal ?? this.#host.unexpectedStopAbortSignal?.();
+				if (!confirmer || !approvalSignal || approvalSignal.aborted) return false;
+				const approved = await this.#confirmUsageFallback(
+					confirmer,
+					{
+						from: currentSelector,
+						to: selector.raw,
+						remainingPercent: undefined,
+						reason: "paid-escalation",
+						budgetUsd,
+						catalogRatesPerMillion: {
+							input: candidate.cost.input,
+							output: candidate.cost.output,
+						},
+					},
+					approvalSignal,
+				);
+				if (!approved || approvalSignal.aborted) return false;
+			}
+		}
 		const apiKey =
 			options.apiKey ??
 			(await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId(), { signal: options.signal }));
