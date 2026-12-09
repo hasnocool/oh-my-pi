@@ -260,6 +260,39 @@ describe("WorkPool dispatch", () => {
 		await finishPool(session, workpool);
 	});
 
+	it("returns an unstarted batch to the queue when another pool wins the final run slot", async () => {
+		const session = makeSession([], 2);
+		const manager = session.asyncJobManager!;
+		const originalRegister = manager.register.bind(manager);
+		let rejectFirstBatchRegistration = true;
+		const registerSpy = vi.spyOn(manager, "register").mockImplementation((type, label, run, options) => {
+			if (label.endsWith("-b1") && rejectFirstBatchRegistration) {
+				rejectFirstBatchRegistration = false;
+				throw new Error("Background job limit reached (1). Another worker acquired the final slot.");
+			}
+			return originalRegister(type, label, run, options);
+		});
+		const { gates } = gatedFirstTurns();
+		stubFollowUps();
+		const workpool = pool(session, "capacity-race");
+		workpool.push(["one"]);
+
+		// Simulate the cross-thread race between checking availableSlots and
+		// registering the batch. The item must be re-queued and retried, not left
+		// marked running with no backing job.
+		await until(() => gates.size === 1);
+		expect(rejectFirstBatchRegistration).toBe(false);
+		expect(registerSpy.mock.calls.filter(([, label]) => label.endsWith("-b1"))).toHaveLength(2);
+		expect(workpool.items[0]?.status).toBe("running");
+		expect(workpool.batches).toHaveLength(1);
+
+		const agentId = workpool.agents[0]?.id;
+		if (!agentId) throw new Error("workpool agent was not retained for capacity retry");
+		gates.get(agentId)?.resolve();
+		await finishPool(session, workpool);
+		expect(workpool.items[0]?.status).toBe("completed");
+	});
+
 	it("waits for a root-manager run slot and resumes queued work when any job settles", async () => {
 		const session = makeSession([], 2, false, undefined, 1);
 		const manager = session.asyncJobManager!;
