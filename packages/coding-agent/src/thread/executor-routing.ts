@@ -135,11 +135,12 @@ export async function runSubprocessPlaced(
 	pool: SubagentWorkerPool,
 	options: ExecutorOptions,
 	runHere: (options: ExecutorOptions) => Promise<SingleResult>,
+	rootThresholds?: SubagentRunRequest["rootThresholds"],
 ): Promise<SingleResult> {
 	const placed = pool.place();
 	let request: SubagentRunRequest | undefined;
 	try {
-		request = placed.worker ? subagentRunRequest(bridgeIntegrationOptions(options)) : undefined;
+		request = placed.worker ? subagentRunRequest(bridgeIntegrationOptions(options), rootThresholds) : undefined;
 	} catch (error) {
 		placed.release();
 		throw error;
