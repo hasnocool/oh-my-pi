@@ -53,17 +53,15 @@ const DEFAULT_INIT_TIMEOUT_MS = 30_000;
 const DEFAULT_IDLE_MS = 60_000;
 
 /**
- * Concurrent subagent runs below which every run stays on the main thread. A worker costs
- * ~100–300 MB and a ~0.2–0.5s boot, while subagents mostly wait on model streams, so a
- * handful of them share the main thread fine; past this, the main thread (which also
- * drives the TUI) gets its first helper, and one more per doubling.
+ * Number of runs assigned to each worker before another worker is added.
+ * The production default is one, so each concurrent top-level subagent gets
+ * its own worker thread until the configured worker cap is reached.
  */
 export const SUBAGENT_WORKER_THRESHOLD = 1;
 
 /**
- * Worker threads the pool may use with `inFlight` subagent runs main placed (counting the
- * one being placed): 0 below `threshold`, then one per doubling — [9,18) → 1, [18,36) → 2,
- * [36,72) → 3, … — capped at `maxWorkers`.
+ * Worker threads available for `inFlight` subagent runs: one additional
+ * worker per `threshold` runs, capped at `maxWorkers`.
  */
 export function allowedSubagentWorkers(
 	inFlight: number,
@@ -352,13 +350,11 @@ export interface SubagentWorkerPoolOptions {
 	readonly idleMs?: number;
 	/** Number of concurrent subagent runs per worker before the next thread is opened; default 1. */
 	readonly threshold?: number;
-	readonly threshold?: number;
 	/**
 	 * Whether the main/UI thread may host subagent runs; default true for mixed placement.
 	 * Production CLI placement sets false so subagents run on configured workers and the main
 	 * thread stays available for the TUI.
 	 */
-	readonly hostsOnMain?: boolean;
 	readonly hostsOnMain?: boolean;
 	/**
 	 * Options for every spawned worker. Its `warmUp` runs only on workers started ahead of
