@@ -311,8 +311,8 @@ export interface AgentStorageApi {
 	getModelHealth(): Promise<Map<string, ModelHealthStats>>;
 	/** Persist the selector's rate-limit cooldown across process restarts. */
 	setModelCooldown(modelKey: string, untilMs: number): void;
-	/** Read a future cooldown, or undefined after it expires. */
-	getModelCooldown(modelKey: string): number | undefined;
+	/** Read a future cooldown, or undefined after it expires; awaitable across worker RPC boundaries. */
+	getModelCooldown(modelKey: string): Promise<number | undefined>;
 	/** Clear a model's persisted cooldown after a successful response. */
 	clearModelCooldown(modelKey: string): void;
 	/** Claim a one-time notice across every process sharing the database. */
@@ -1116,7 +1116,7 @@ FROM model_usage_legacy
 	}
 
 	/** Returns a future cooldown timestamp; expired cooldowns are treated as absent. */
-	getModelCooldown(modelKey: string): number | undefined {
+	async getModelCooldown(modelKey: string): Promise<number | undefined> {
 		try {
 			const row = this.#connection.getModelCooldown.get(modelKey) as { cooldown_until_ms?: number } | undefined;
 			return row?.cooldown_until_ms && row.cooldown_until_ms > Date.now() ? row.cooldown_until_ms : undefined;
