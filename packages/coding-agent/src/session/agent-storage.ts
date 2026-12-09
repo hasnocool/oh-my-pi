@@ -423,11 +423,11 @@ ON CONFLICT(model_key) DO UPDATE SET
 						(model_key, requests, successes, failures, rate_limits, context_overflows, last_success_at_ms, updated_at_ms)
 						VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7)
 						ON CONFLICT(model_key) DO UPDATE SET
-						requests = model_health.requests + 1,
-						successes = model_health.successes + excluded.successes,
-						failures = model_health.failures + excluded.failures,
-						rate_limits = model_health.rate_limits + excluded.rate_limits,
-						context_overflows = model_health.context_overflows + excluded.context_overflows,
+						requests = (CASE WHEN model_health.requests >= ${MODEL_PERF_DECAY_AT} THEN model_health.requests * 0.5 ELSE model_health.requests END) + 1,
+						successes = (CASE WHEN model_health.requests >= ${MODEL_PERF_DECAY_AT} THEN model_health.successes * 0.5 ELSE model_health.successes END) + excluded.successes,
+						failures = (CASE WHEN model_health.requests >= ${MODEL_PERF_DECAY_AT} THEN model_health.failures * 0.5 ELSE model_health.failures END) + excluded.failures,
+						rate_limits = (CASE WHEN model_health.requests >= ${MODEL_PERF_DECAY_AT} THEN model_health.rate_limits * 0.5 ELSE model_health.rate_limits END) + excluded.rate_limits,
+						context_overflows = (CASE WHEN model_health.requests >= ${MODEL_PERF_DECAY_AT} THEN model_health.context_overflows * 0.5 ELSE model_health.context_overflows END) + excluded.context_overflows,
 						last_success_at_ms = MAX(model_health.last_success_at_ms, excluded.last_success_at_ms),
 						updated_at_ms = excluded.updated_at_ms`,
 				),
@@ -436,9 +436,9 @@ ON CONFLICT(model_key) DO UPDATE SET
 						(model_key, tool_calls, successful_tool_calls, failed_tool_calls, updated_at_ms)
 						VALUES (?1, 1, ?2, ?3, ?4)
 						ON CONFLICT(model_key) DO UPDATE SET
-						tool_calls = model_health.tool_calls + 1,
-						successful_tool_calls = model_health.successful_tool_calls + excluded.successful_tool_calls,
-						failed_tool_calls = model_health.failed_tool_calls + excluded.failed_tool_calls,
+						tool_calls = (CASE WHEN model_health.tool_calls >= ${MODEL_PERF_DECAY_AT} THEN model_health.tool_calls * 0.5 ELSE model_health.tool_calls END) + 1,
+						successful_tool_calls = (CASE WHEN model_health.tool_calls >= ${MODEL_PERF_DECAY_AT} THEN model_health.successful_tool_calls * 0.5 ELSE model_health.successful_tool_calls END) + excluded.successful_tool_calls,
+						failed_tool_calls = (CASE WHEN model_health.tool_calls >= ${MODEL_PERF_DECAY_AT} THEN model_health.failed_tool_calls * 0.5 ELSE model_health.failed_tool_calls END) + excluded.failed_tool_calls,
 						updated_at_ms = excluded.updated_at_ms`,
 				),
 				listModelHealth: prepare(
