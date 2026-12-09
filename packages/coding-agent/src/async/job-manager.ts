@@ -784,9 +784,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return id;
 	}
 
-	cancelWorkSlotRequest(requestId: string): boolean {
+	cancelWorkSlotRequest(requestId: string, ownerKey?: string): boolean {
 		const request = this.#workSlotRequests.get(requestId);
-		if (!request) return false;
+		if (!request || (ownerKey !== undefined && request.ownerKey !== ownerKey)) return false;
 		if (request.status === "reserved" && request.reservationId) {
 			return this.releaseWorkSlotReservation(request.reservationId);
 		}
@@ -798,9 +798,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return true;
 	}
 
-	releaseWorkSlotReservation(reservationId: string): boolean {
+	releaseWorkSlotReservation(reservationId: string, ownerKey?: string): boolean {
 		const reservation = this.#workSlotReservations.get(reservationId);
-		if (!reservation) return false;
+		if (!reservation || (ownerKey !== undefined && reservation.ownerKey !== ownerKey)) return false;
 		this.#workSlotReservations.delete(reservationId);
 		this.#workSlotRequests.delete(reservation.requestId);
 		const pool = this.#workSlotPools.get(reservation.poolId);
@@ -813,7 +813,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/** Drop pending requests and unconsumed reservations when their worker exits. */
 	cancelWorkSlotsForOwner(ownerKey: string): void {
 		for (const request of this.#workSlotRequests.values()) {
-			if (request.ownerKey === ownerKey) this.cancelWorkSlotRequest(request.id);
+			if (request.ownerKey === ownerKey) this.cancelWorkSlotRequest(request.id, ownerKey);
 		}
 	}
 
