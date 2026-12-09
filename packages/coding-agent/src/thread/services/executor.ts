@@ -7,7 +7,8 @@
  */
 import { runFollowUpTurnOnThisThread, runSubagentFollowUpTurn, runSubagentRunRequest } from "../../task/executor";
 import { invalidateRemoteAuthAvailability } from "./auth-remote";
-import { setWorkerMainLink } from "../executor-routing";
+import { runSubprocessPlaced, setWorkerMainLink } from "../executor-routing";
+import { existingSubagentWorkerPool } from "../subagent-worker";
 import type { ThreadService } from "../services";
 
 /** Subagent run, follow-up turn, and cold-revive entry points across worker links; see the module doc. */
