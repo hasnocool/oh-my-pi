@@ -2620,29 +2620,42 @@ export class TurnRecovery {
 			sourceModel.provider === latestAssistant.provider &&
 			sourceModel.id === latestAssistant.model;
 		const performanceAware = cfgRetryPerformanceAwareFallback.get(this.#host.settings);
-		const selectionStorage = performanceAware ? this.#host.settings.getStorage() : undefined;
+		const qualityAware = cfgRetryQualityAwareFallback.get(this.#host.settings);
+		const selectionStorage = performanceAware || qualityAware ? this.#host.settings.getStorage() : undefined;
 		let performance: ReturnType<NonNullable<typeof selectionStorage>["getModelPerf"]> | undefined;
 		let health: Awaited<ReturnType<NonNullable<typeof selectionStorage>["getModelHealth"]>> | undefined;
+		let validation: Awaited<ReturnType<NonNullable<typeof selectionStorage>["getModelValidationStats"]>> | undefined;
 		if (selectionStorage) {
-			// Health lookup crosses an asynchronous worker RPC; do not synchronously block the worker.
-			[performance, health] = await Promise.all([
+			// Telemetry reads cross an asynchronous worker RPC; do not synchronously block the worker.
+			[performance, health, validation] = await Promise.all([
 				Promise.resolve(selectionStorage.getModelPerf()),
 				selectionStorage.getModelHealth(),
+				qualityAware ? selectionStorage.getModelValidationStats() : Promise.resolve(new Map()),
 			]);
 		}
 		for (const role of this.retryFallbackChainKeys(currentSelector)) {
 			const configuredCandidates = this.findRetryFallbackCandidates(role, currentSelector, undefined, options);
-			// Do not reorder cross-provider or non-NVIDIA chains. The NVIDIA free-endpoint
-			// profile explicitly opts in, and its authored chain remains the low-confidence prior.
-			const candidates =
-				performanceAware &&
-					selectionStorage &&
-					performance &&
-					health &&
-					configuredCandidates.length > 1 &&
-					configuredCandidates.every(candidate => candidate.provider === "nvidia")
-					? rankModelCandidates(configuredCandidates, performance, health)
-					: configuredCandidates;
+			const allNvidia = configuredCandidates.every(candidate => candidate.provider === "nvidia");
+			const shouldRank =
+				configuredCandidates.length > 1 &&
+				((qualityAware && configuredCandidates.length > 1) || (performanceAware && allNvidia));
+			let candidates = configuredCandidates;
+			if (shouldRank && selectionStorage && performance && health && validation) {
+				// Resolve price classification from the existing catalog/ModelRegistry;
+				// a missing or unknown price is never silently treated as free.
+				const rankedInputs = configuredCandidates.map(selector => {
+					const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
+					const model = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
+					return { selector, provider: selector.provider, id: selector.id, pricingStatus: model?.pricingStatus };
+				});
+				candidates = rankModelCandidates(
+					rankedInputs,
+					performance,
+					health,
+					undefined,
+					validation,
+				).map(entry => entry.selector);
+			}
 			for (const selector of candidates) {
 				if (await this.isRetryFallbackSelectorSuppressed(selector)) continue;
 				// A refusal walk visits any one model at most once per turn. Without this a
