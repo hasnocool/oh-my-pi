@@ -5342,7 +5342,7 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 
 /** A routed {@link runSubprocess} call as it crosses into a worker. */
 export interface SubagentRunRequest {
-	/** The caller's options, after `bridgeIntegrationOptions`. */
+	/** Caller options; main applies integration bridges before forwarding to a different worker. */
 	readonly options: ExecutorOptions;
 	/** Root compaction thresholds tagged on `options.settings` (a symbol property, which never crosses). */
 	readonly rootThresholds: RootCompactionThresholds | undefined;
