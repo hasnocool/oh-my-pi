@@ -141,6 +141,56 @@ describe("AsyncJobManager", () => {
 		}
 	});
 
+	test("only the requesting worker can cancel or release its work-slot reservation", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 0 });
+		const callbackStarted = Promise.withResolvers<string>();
+		const callbackGate = Promise.withResolvers<void>();
+		const blocker = Promise.withResolvers<void>();
+		let pendingCallbackCalled = false;
+		try {
+			manager.requestWorkSlot(
+				"pool-owned-reservation",
+				"Main",
+				1,
+				async reservationId => {
+					callbackStarted.resolve(reservationId);
+					await callbackGate.promise;
+				},
+				"worker-a",
+			);
+			const reservationId = await callbackStarted.promise;
+			expect(manager.releaseWorkSlotReservation(reservationId, "worker-b")).toBe(false);
+			expect(manager.availableSlots).toBe(0);
+			expect(manager.releaseWorkSlotReservation(reservationId, "worker-a")).toBe(true);
+			callbackGate.resolve();
+			await waitForCondition(() => manager.availableSlots === 1);
+
+			const blockerId = manager.register("task", "owner-scope-blocker", async () => {
+				await blocker.promise;
+				return "released";
+			});
+			const requestId = manager.requestWorkSlot(
+				"pool-owned-pending",
+				"Main",
+				1,
+				() => {
+					pendingCallbackCalled = true;
+				},
+				"worker-a",
+			);
+			expect(manager.cancelWorkSlotRequest(requestId, "worker-b")).toBe(false);
+			expect(manager.cancelWorkSlotRequest(requestId, "worker-a")).toBe(true);
+			blocker.resolve();
+			await manager.getJob(blockerId)!.promise;
+			await waitForCondition(() => manager.availableSlots === 1);
+			expect(pendingCallbackCalled).toBe(false);
+		} finally {
+			callbackGate.resolve();
+			blocker.resolve();
+			await manager.dispose();
+		}
+	});
+
 	test("forwards progress, swallows progress callback errors, and delivers completion", async () => {
 		const progressEvents: Array<{ text: string; details?: Record<string, unknown> }> = [];
 		const { manager, completions } = recordingManager();
