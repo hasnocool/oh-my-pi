@@ -8,7 +8,7 @@
 import { runFollowUpTurnOnThisThread, runSubagentFollowUpTurn, runSubagentRunRequest } from "../../task/executor";
 import { invalidateRemoteAuthAvailability } from "./auth-remote";
 import { runSubprocessPlaced, setWorkerMainLink } from "../executor-routing";
-import { existingSubagentWorkerPool } from "../subagent-worker";
+import { subagentWorkerPool } from "../subagent-worker";
 import type { ThreadService } from "../services";
 
 /** Subagent run, follow-up turn, and cold-revive entry points across worker links; see the module doc. */
@@ -23,8 +23,12 @@ export const executorThreadService: ThreadService = {
 		// return to that worker through runFollowUpTurnOnHome.
 		peer.link.handle("runSubprocessFromWorker", request => {
 			const runHere = (options: typeof request.options) => runSubagentRunRequest({ ...request, options });
-			const pool = existingSubagentWorkerPool();
-			return pool ? runSubprocessPlaced(pool, request.options, runHere, request.rootThresholds) : runHere(request.options);
+			const pool = request.options.settings ? subagentWorkerPool(request.options.settings) : undefined;
+			// When worker mode has been disabled since the parent was placed, keep
+			// this child on its calling worker instead of moving it to main.
+			return pool
+				? runSubprocessPlaced(pool, request.options, runHere, request.rootThresholds)
+				: peer.link.call("runSubprocess", request);
 		});
 	},
 
