@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import type { ModelHealthStats, ModelPerfStats } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import type { ModelHealthStats, ModelPerfStats, ModelValidationStats } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { rankModelCandidates } from "@oh-my-pi/pi-coding-agent/session/model-selection";
 
 const candidates = [
@@ -67,6 +67,24 @@ describe("performance-aware model candidate ranking", () => {
 		]);
 	});
 
+	it("uses deterministic validation pass rate as a separate quality signal", () => {
+		const validation = new Map<string, ModelValidationStats>([
+			["nvidia/slow-unreliable", { runs: 10, passes: 2, failures: 8, passRate: 0.2, byKind: {
+				test: { runs: 10, passes: 2, failures: 8, lastRunAtMs: 10 },
+				typecheck: { runs: 0, passes: 0, failures: 0, lastRunAtMs: null },
+				lint: { runs: 0, passes: 0, failures: 0, lastRunAtMs: null },
+				build: { runs: 0, passes: 0, failures: 0, lastRunAtMs: null },
+			} }],
+			["nvidia/fast-reliable", { runs: 10, passes: 10, failures: 0, passRate: 1, byKind: {
+				test: { runs: 10, passes: 10, failures: 0, lastRunAtMs: 10 },
+				typecheck: { runs: 0, passes: 0, failures: 0, lastRunAtMs: null },
+				lint: { runs: 0, passes: 0, failures: 0, lastRunAtMs: null },
+				build: { runs: 0, passes: 0, failures: 0, lastRunAtMs: null },
+			} }],
+		]);
+		const ranked = rankModelCandidates(candidates.slice(0, 2), performance, health, 5, validation);
+		expect(ranked.map(candidate => candidate.id)).toEqual(["fast-reliable", "slow-unreliable"]);
+	});
 	it("does not mutate the configured candidate array", () => {
 		const original = candidates.map(candidate => candidate.id);
 		rankModelCandidates(candidates, performance, health);
