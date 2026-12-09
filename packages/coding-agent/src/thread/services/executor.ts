@@ -1,9 +1,9 @@
 /**
  * Subagent run, follow-up turn, and cold-revive entry points across worker links.
  *
- * Worker side: serves main's routed `runSubprocess` (`../executor-routing`), follow-up
- * turns of sessions homed here, and cold revives. Main side: serves follow-up turns a
- * worker forwards for sessions homed elsewhere, routing them on.
+ * Worker side: serves main's routed `runSubprocess`, follow-up turns of sessions homed
+ * here, and cold revives. Main side: routes follow-up turns to their home workers and
+ * worker-originated new runs through the process-wide placement policy.
  */
 import { runFollowUpTurnOnThisThread, runSubagentFollowUpTurn, runSubagentRunRequest } from "../../task/executor";
 import { invalidateRemoteAuthAvailability } from "./auth-remote";
