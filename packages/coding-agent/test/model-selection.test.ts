@@ -62,8 +62,8 @@ describe("performance-aware model candidate ranking", () => {
 		const ranked = rankModelCandidates(candidates, performance, health);
 		expect(ranked.map(candidate => candidate.id)).toEqual([
 			"fast-reliable",
-			"slow-unreliable",
 			"not-yet-measured",
+			"slow-unreliable",
 		]);
 	});
 
