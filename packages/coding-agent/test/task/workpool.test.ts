@@ -319,6 +319,37 @@ describe("WorkPool dispatch", () => {
 		expect(workpool.items.map(item => item.status)).toEqual(["cancelled", "cancelled"]);
 	});
 
+	it("keeps the global slot occupied until a cancelled active turn actually settles", async () => {
+		const session = makeSession([], 2, false, undefined, 1);
+		const manager = session.asyncJobManager!;
+		const { gates } = gatedFirstTurns();
+		stubFollowUps();
+		const active = pool(session, "cancel-active");
+		const waiting = pool(session, "waiting");
+
+		active.push(["long-running"]);
+		await until(() => gates.has("cancel-active-1"));
+		waiting.push(["next"]);
+		await until(() => waiting.items[0]?.status === "queued");
+
+		// Cancelling the aggregate job propagates to the batch, but the mock
+		// worker deliberately ignores abort until its in-flight turn unwinds.
+		expect(manager.cancel(active.name, { ownerId: "Main" })).toBe(true);
+		expect(manager.getJob("cancel-active-cancel-active-1-b1")?.status).toBe("cancelled");
+		expect(manager.availableSlots).toBe(0);
+		expect(waiting.agents).toHaveLength(0);
+
+		gates.get("cancel-active-1")?.resolve();
+		await until(() => gates.has("waiting-1"));
+		expect(manager.availableSlots).toBe(0);
+		gates.get("waiting-1")?.resolve();
+
+		await finishPool(session, active);
+		await finishPool(session, waiting);
+		expect(active.closed).toBe(true);
+		expect(waiting.items[0]?.status).toBe("completed");
+	});
+
 	it("returns an unstarted batch to the queue when another pool wins the final run slot", async () => {
 		const session = makeSession([], 2);
 		const manager = session.asyncJobManager!;
