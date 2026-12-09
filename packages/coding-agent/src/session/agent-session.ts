@@ -1302,6 +1302,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#lastAppendOnlyResolution?: { enable: boolean; providerId: string | undefined };
 	#eventListeners: AgentSessionEventListener[] = [];
 	#activeToolExecutionUpdates = new Map<string, Extract<AgentSessionEvent, { type: "tool_execution_update" }>>();
+	/** Model attribution for tool calls, retained until their terminal result arrives. */
+	#toolCallModels = new Map<string, string>();
 	/**
 	 * Calls of this logical session that returned while their background job runs. The job's settled frame
 	 * is the call's final state, which {@link #recordJobResult} persists.
@@ -5059,6 +5061,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recordJobResult(event);
 			}
 		} else if (event.type === "tool_execution_end") {
+			const modelKey = this.#toolCallModels.get(event.toolCallId);
+			this.#toolCallModels.delete(event.toolCallId);
+			// A background job's initial "running" frame is not its final outcome.
+			if (modelKey && asyncJobState(event.result.details) !== "running") {
+				this.settings.getStorage()?.recordModelToolOutcome(modelKey, !event.result.isError);
+			}
 			const frame = this.#activeToolExecutionUpdates.get(event.toolCallId);
 			this.#activeToolExecutionUpdates.delete(event.toolCallId);
 			if (asyncJobState(event.result.details) === "running") {
@@ -5824,6 +5832,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		if (event.type === "tool_execution_start") {
+			const issuingModel = this.model;
+			if (issuingModel) {
+				this.#toolCallModels.set(event.toolCallId, `${issuingModel.provider}/${issuingModel.id}`);
+			}
 			this.#recordToolExecutionStart(event);
 		}
 
@@ -5944,6 +5956,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			if (event.message.role === "assistant") {
 				const assistantMsg = event.message as AssistantMessage;
+				const modelKey = `${assistantMsg.provider}/${assistantMsg.model}`;
+				const requestFailed = assistantMsg.stopReason === "error";
+				const failureText =
+					typeof (assistantMsg as AssistantMessage & { errorMessage?: unknown }).errorMessage === "string"
+						? (assistantMsg as AssistantMessage & { errorMessage: string }).errorMessage
+						: "";
+				const storage = this.settings.getStorage();
+				storage?.recordModelOutcome(modelKey, {
+					success: !requestFailed,
+					rateLimited:
+						requestFailed &&
+						(/\\b429\\b|rate.?limit|too many requests|quota exceeded|resource exhausted/i.test(failureText)),
+					contextOverflow:
+						requestFailed &&
+						(/context.{0,24}(?:overflow|length|window|limit)|(?:maximum|max).{0,24}tokens|too many tokens/i.test(
+							failureText,
+						)),
+				});
+				if (!requestFailed) {
+					storage?.clearModelCooldown(modelKey);
+					this.#modelRegistry.clearSuppressedSelector(modelKey);
+				}
 				// Fold this turn's timing into per-model perf aggregates (drives the
 				// /models TPS/TTFT display). Errored turns measure nothing; aborted
 				// turns with reported usage are still valid throughput samples.
