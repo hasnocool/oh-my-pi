@@ -187,7 +187,7 @@ function resolveCredentialInFlightLimit(
 
 /** A stable, non-secret daemon/local slot scope for one stored credential row. */
 function credentialSlotScope(provider: string, credentialId: number): string {
-	return `\\u0000credential\\u0000${provider}\\u0000${credentialId}`;
+	return `credential:${provider}:${credentialId}`;
 }
 
 /**
