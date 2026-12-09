@@ -46,11 +46,17 @@ NVIDIA_MODEL=z-ai/glm-5.3-flash bash examples/nvidia-nim-free/smoke-test.sh
 
 The sample uses the provider's native `nvidia` ID, so do not add a second custom provider with the same endpoint. Keep the key in OMP's credential store or an environment variable, never in `models.yml` or a committed file.
 
-## Conservative concurrency and retry policy
+## Conservative concurrency, health telemetry and retry policy
 
 The profile sets `providers.maxInFlightRequests.nvidia: 1` so simultaneous main-agent and subagent calls do not immediately compete against the same shared endpoint allowance. The setting is shared across local OMP processes using the same config root. Increase it to `2` only after monitoring real usage and error rates.
 
 The sample adds exact-model fallback chains for the NVIDIA models but deliberately leaves global retry count and backoff settings unchanged, because those settings also affect every other provider. A Super VL failure can walk to GLM Flash, Lightning, MiniMax and then Bolt under the harness's existing retry policy. These are model fallbacks, not a guarantee that a failed task is semantically equivalent on a smaller model; inspect the final result and test tool-call workflows.
+
+The NVIDIA profile opts into `retry.performanceAwareFallback: true`. This extends the existing `AgentStorage` SQLite database rather than creating a second store. Request success/failure, recognized rate-limit and context-overflow categories, and completed tool-call outcomes are recorded without prompts, response bodies, or provider error text. The existing TPS/TTFT measurements remain the source for speed signals.
+
+Configured fallback order remains the prior: ranking is activated only for an all-NVIDIA chain after at least two candidates have five recorded requests. Reliability and tool success carry more weight than throughput; low-confidence candidates stay close to their authored chain position. This is a ranking aid, not a quota oracle or guarantee of model quality.
+
+Rate-limit cooldowns continue to use OMP's existing registry suppression and retry-after handling, with the expiry persisted in the existing shared `agent.db` so a process restart does not immediately retry an endpoint known to be unavailable. Worker telemetry is forwarded through OMP's existing main-thread storage RPC; workers do not open their own SQLite connections.
 
 ## Verification checklist
 
