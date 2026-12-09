@@ -4,8 +4,8 @@
 
 modelRoles:
   default: nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b
-  slow: nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b
-  plan: nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b
+  slow: nvidia/z-ai/glm-5.3-flash
+  plan: nvidia/z-ai/glm-5.3-flash
   vision: nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b
   task: nvidia/nvidia/nemotron-3.5-lightning-30b-a3b
   smol: nvidia/nvidia/nemotron-3.5-bolt-e4b
@@ -22,7 +22,14 @@ retry:
   fallbackOn: any
   fallbackChains:
     nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b:
+      - nvidia/z-ai/glm-5.3-flash
       - nvidia/nvidia/nemotron-3.5-lightning-30b-a3b
+      - nvidia/minimaxai/minimax-m3.1-flash
+      - nvidia/nvidia/nemotron-3.5-bolt-e4b
+    nvidia/z-ai/glm-5.3-flash:
+      - nvidia/nvidia/nemotron-3.5-lightning-30b-a3b
+      - nvidia/minimaxai/minimax-m3.1-flash
       - nvidia/nvidia/nemotron-3.5-bolt-e4b
     nvidia/nvidia/nemotron-3.5-lightning-30b-a3b:
+      - nvidia/minimaxai/minimax-m3.1-flash
       - nvidia/nvidia/nemotron-3.5-bolt-e4b
