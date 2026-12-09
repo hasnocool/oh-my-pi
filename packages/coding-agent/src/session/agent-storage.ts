@@ -1180,10 +1180,6 @@ FROM model_usage_legacy
 		void this.#validationDrain.flush();
 		const result = new Map<string, ModelValidationStats>();
 		try {
-			for (const key of ["test", "typecheck", "lint", "build"] as const) {
-				// Every model has at most one aggregate row per validator kind.
-				void key;
-			}
 			for (const row of this.#connection.listModelValidation.all() as ModelValidationRow[]) {
 				if (!["test", "typecheck", "lint", "build"].includes(row.validation_kind)) continue;
 				const kind = row.validation_kind as ModelValidationKind;
