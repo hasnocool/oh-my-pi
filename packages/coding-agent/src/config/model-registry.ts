@@ -2883,8 +2883,21 @@ export class ModelRegistry {
 					)
 				: models;
 
+		const withLocalPricing =
+			["ollama", "llama.cpp", "lm-studio", "apple"].includes(providerConfig.provider)
+				? withDecoderMetadata.map(model =>
+						model.pricingStatus === "free"
+							? model
+							: buildModel({
+									...model,
+									pricingStatus: "free",
+									compat: model.compatConfig,
+								} as ModelSpec<Api>),
+					)
+				: withDecoderMetadata;
+
 		const withRemoteCompaction = providerConfig.remoteCompaction
-			? withDecoderMetadata.map(model =>
+			? withLocalPricing.map(model =>
 					buildModel({
 						...model,
 						remoteCompaction: mergeProviderRemoteCompactionConfig(
@@ -2894,7 +2907,7 @@ export class ModelRegistry {
 						compat: model.compatConfig,
 					} as ModelSpec<Api>),
 				)
-			: withDecoderMetadata;
+			: withLocalPricing;
 
 		// User config plumbing, not catalog policy: an ollama provider configured
 		// for Responses moves its completions-discovered rows onto that API.
