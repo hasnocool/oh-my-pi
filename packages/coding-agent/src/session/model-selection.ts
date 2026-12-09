@@ -89,7 +89,6 @@ export function rankModelCandidates<T extends ModelSelectionCandidate>(
 			const overflowRate = requests > 0 ? (stats?.contextOverflows ?? 0) / requests : 0;
 			const throughput = speedScores.get(key) ?? 0.5;
 			const latency = latencyScores.get(key) ?? 0.5;
-
 			const operationalScore = clamp(
 				0.58 * successRate +
 					0.18 * toolSuccessRate +
@@ -98,34 +97,37 @@ export function rankModelCandidates<T extends ModelSelectionCandidate>(
 					0.22 * rateLimitRate -
 					0.12 * overflowRate,
 			);
-			// Deterministic tests/typechecks/lint/build runs are a separate signal
-			// from HTTP success and tool-call success. Only blend them after three
-			// observations; confidence rises gradually to avoid one test run
-			// overwhelming the request history.
 			const validation = validationStats?.get(key);
-			const validationConfidence =
-				(validation?.runs ?? 0) >= 3 ? clamp((validation?.runs ?? 0) / 10) : 0;
-			const observedScore =
-				operationalScore * (1 - 0.25 * validationConfidence) +
-				(validation?.passRate ?? 0.5) * (0.25 * validationConfidence);
+			const validationReady = (validation?.runs ?? 0) >= 3;
+			const validationPassRate = validation?.passRate ?? 0.5;
 			const confidence = sampled ? clamp(requests / (minimumRequests * 4)) : 0;
-			// Explicitly free models get first consideration. Paid, variable, or
-			// unknown-price models carry a modest penalty until deterministic
-			// validation history establishes that the free alternatives are weaker.
-			const pricePenalty =
-				candidate.pricingStatus === "free"
-					? 0
-					: candidate.pricingStatus === "included"
-						? 0.025
-						: 0.12 * (1 - validationConfidence);
-			// A tiny stable prior preserves explicit chain order while evidence is sparse.
 			const configuredOrderPrior = 0.5 + ((candidates.length - index) / candidates.length) * 0.005;
+			const score = confidence * operationalScore + (1 - confidence) * configuredOrderPrior;
+			const priceTier =
+				candidate.pricingStatus === "free" ? 0 : candidate.pricingStatus === "included" ? 1 : 2;
+			const validationPricePenalty = priceTier === 0 ? 0 : priceTier === 1 ? 0.015 : 0.05;
 			return {
 				candidate,
 				index,
-				score: confidence * observedScore + (1 - confidence) * configuredOrderPrior - pricePenalty * confidence,
+				score,
+				priceTier,
+				validationReady,
+				qualityScore: validationPassRate - validationPricePenalty,
 			};
 		})
-		.sort((a, b) => b.score - a.score || a.index - b.index)
+		.sort((a, b) => {
+			// Response speed/reliability never proves intelligence. Without at
+			// least three deterministic validator outcomes for BOTH models, prefer
+			// the cheaper tier and retain configured order within it. Once both
+			// have task-quality evidence, a clearly better validation pass rate
+			// may justify spending on a paid model.
+			if (a.validationReady && b.validationReady) {
+				const qualityDelta = b.qualityScore - a.qualityScore;
+				if (Math.abs(qualityDelta) >= 0.025) return qualityDelta;
+			} else if (a.priceTier !== b.priceTier) {
+				return a.priceTier - b.priceTier;
+			}
+			return b.score - a.score || a.index - b.index;
+		})
 		.map(entry => entry.candidate);
 }
