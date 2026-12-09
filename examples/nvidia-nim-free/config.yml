@@ -16,10 +16,7 @@ providers:
     nvidia: 1
 
 retry:
-  maxRetries: 2
-  baseDelayMs: 1000
-  maxDelayMs: 30000
-  fallbackOn: any
+  # This model-specific routing does not change global retry/backoff policy.
   fallbackChains:
     nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b:
       - nvidia/z-ai/glm-5.3-flash
