@@ -47,6 +47,8 @@ export type SubagentMainApi = {
 	ping: RpcMethod<[nonce: number], number>;
 	/** Route a follow-up turn of a session not homed on the calling worker to its home thread. */
 	runFollowUpTurn: RpcMethod<[options: FollowUpTurnOptions], SingleResult>;
+	/** Submit a new subagent run from a worker to the process-wide scheduler for placement on any host. */
+	runSubprocessFromWorker: RpcMethod<[request: SubagentRunRequest], SingleResult>;
 };
 
 /** Methods a subagent host worker serves to the main thread. */
