@@ -47,8 +47,12 @@ function makeSession(
 	concurrency = 2,
 	freshAgents = false,
 	deliveries?: Array<{ id: string; text: string }>,
+	maxRunningJobs?: number,
 ): ToolSession {
-	const manager = new AsyncJobManager({ retentionMs: 0 });
+	const manager = new AsyncJobManager({
+		retentionMs: 0,
+		...(maxRunningJobs !== undefined ? { maxRunningJobs } : {}),
+	});
 	if (deliveries) {
 		manager.registerDeliverySink("Main", (id, text) => {
 			deliveries.push({ id, text });
@@ -254,6 +258,45 @@ describe("WorkPool dispatch", () => {
 		expect(followUp?.message).not.toContain("todo");
 		follow.resolve();
 		await finishPool(session, workpool);
+	});
+
+	it("waits for a root-manager run slot and resumes queued work when any job settles", async () => {
+		const session = makeSession([], 2, false, undefined, 1);
+		const manager = session.asyncJobManager!;
+		const blocker = Promise.withResolvers<void>();
+		const blockerId = manager.register(
+			"task",
+			"capacity-blocker",
+			async () => {
+				await blocker.promise;
+				return "released";
+			},
+			{ id: "capacity-blocker", ownerId: "Main" },
+		);
+		const { gates } = gatedFirstTurns();
+		const follow = stubFollowUps();
+		const workpool = pool(session, "capacity");
+		workpool.push(["one", "two"]);
+
+		// The aggregate workpool job may wait without a run slot, but no child
+		// starts while the root manager is at its global running-job cap.
+		await until(() => workpool.items.every(item => item.status === "queued"));
+		expect(workpool.agents).toHaveLength(0);
+		expect(manager.availableSlots).toBe(0);
+
+		blocker.resolve();
+		await manager.getJob(blockerId)!.promise;
+		await until(() => gates.size === 1);
+		expect(workpool.items.map(item => item.status)).toEqual(["running", "queued"]);
+
+		const firstAgent = workpool.agents[0]?.id;
+		if (!firstAgent) throw new Error("workpool did not start after the manager slot was released");
+		gates.get(firstAgent)?.resolve();
+		await until(() => follow.mock.calls.length === 1);
+		await finishPool(session, workpool);
+
+		expect(workpool.items.map(item => item.status)).toEqual(["completed", "completed"]);
+		expect(workpool.batches).toHaveLength(2);
 	});
 
 	it("marks only the submitted error item failed after a mixed-result batch", async () => {
