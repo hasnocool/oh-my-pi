@@ -22,7 +22,7 @@ describe("AgentStorage model health telemetry", () => {
 		storage.recordModelToolOutcome("nvidia/nemotron-good", false);
 
 		vi.advanceTimersByTime(MODEL_HEALTH_FLUSH_DELAY_MS);
-		const health = storage.getModelHealth().get("nvidia/nemotron-good");
+		const health = (await storage.getModelHealth()).get("nvidia/nemotron-good");
 		expect(health).toMatchObject({
 			requests: 3,
 			successes: 1,
@@ -43,7 +43,7 @@ describe("AgentStorage model health telemetry", () => {
 			storage.recordModelOutcome("nvidia/nemotron-decay", { success: true });
 		}
 		vi.advanceTimersByTime(MODEL_HEALTH_FLUSH_DELAY_MS);
-		const health = storage.getModelHealth().get("nvidia/nemotron-decay");
+		const health = (await storage.getModelHealth()).get("nvidia/nemotron-decay");
 		expect(health?.requests).toBeLessThan(300);
 		expect(health?.requests).toBeGreaterThan(0);
 		expect(health?.successes).toBe(health?.requests);
