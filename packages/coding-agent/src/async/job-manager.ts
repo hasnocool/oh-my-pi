@@ -704,7 +704,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		}
 		// Queued jobs hold no execution slot yet — only count jobs that are
 		// actually running so a large parked batch cannot starve registration.
-		if (!options?.admitted && this.atCapacity) {
+		if (!options?.queued && !options?.admitted && this.atCapacity) {
 			const maxRunningJobs = this.#maxRunningJobs;
 			// Subagents' jobs share this cap but are not listed to their parent: name who holds the slots.
 			throw new Error(
