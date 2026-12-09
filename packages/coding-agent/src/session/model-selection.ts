@@ -6,7 +6,7 @@
  * influence after multiple candidates have accumulated enough evidence.
  */
 
-import type { ModelHealthStats, ModelPerfStats } from "./agent-storage";
+import type { ModelHealthStats, ModelPerfStats, ModelValidationStats } from "./agent-storage";
 
 export interface ModelSelectionCandidate {
 	provider: string;
@@ -50,6 +50,7 @@ export function rankModelCandidates<T extends ModelSelectionCandidate>(
 	performance: ReadonlyMap<string, ModelPerfStats>,
 	health: ReadonlyMap<string, ModelHealthStats>,
 	minimumRequests = DEFAULT_MINIMUM_REQUESTS,
+	validationStats?: ReadonlyMap<string, ModelValidationStats>,
 ): T[] {
 	if (candidates.length < 2) return [...candidates];
 
@@ -87,7 +88,7 @@ export function rankModelCandidates<T extends ModelSelectionCandidate>(
 			const throughput = speedScores.get(key) ?? 0.5;
 			const latency = latencyScores.get(key) ?? 0.5;
 
-			const observedScore = clamp(
+			const operationalScore = clamp(
 				0.58 * successRate +
 					0.18 * toolSuccessRate +
 					0.14 * throughput +
@@ -95,6 +96,16 @@ export function rankModelCandidates<T extends ModelSelectionCandidate>(
 					0.22 * rateLimitRate -
 					0.12 * overflowRate,
 			);
+			// Deterministic tests/typechecks/lint/build runs are a separate signal
+			// from HTTP success and tool-call success. Only blend them after three
+			// observations; confidence rises gradually to avoid one test run
+			// overwhelming the request history.
+			const validation = validationStats?.get(key);
+			const validationConfidence =
+				(validation?.runs ?? 0) >= 3 ? clamp((validation?.runs ?? 0) / 10) : 0;
+			const observedScore =
+				operationalScore * (1 - 0.25 * validationConfidence) +
+				(validation?.passRate ?? 0.5) * (0.25 * validationConfidence);
 			const confidence = sampled ? clamp(requests / (minimumRequests * 4)) : 0;
 			// A tiny stable prior preserves explicit chain order while evidence is sparse.
 			const configuredOrderPrior = 0.5 + ((candidates.length - index) / candidates.length) * 0.005;
