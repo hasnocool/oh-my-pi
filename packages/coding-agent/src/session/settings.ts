@@ -920,6 +920,20 @@ export const cfgRetryModelFallback = register({
 	},
 });
 
+/** Rank configured fallback candidates using observed reliability and speed once sample counts justify it. */
+export const cfgRetryPerformanceAwareFallback = register({
+	id: "retry.performanceAwareFallback",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Performance-Aware Fallback Ranking",
+		description:
+			"Within an all-NVIDIA fallback chain, use observed request reliability, tool success, throughput and first-token latency to rank eligible models. Configured order remains the prior until at least two candidates have five measured requests.",
+	},
+});
+
 export const cfgRetryFallbackOn = register({
 	id: "retry.fallbackOn",
 	type: "enum",
@@ -1066,6 +1080,7 @@ export const cfgRetry = combine({
 	maxDelayMs: cfgRetryMaxDelayMs,
 	waitForUsageReset: cfgRetryWaitForUsageReset,
 	modelFallback: cfgRetryModelFallback,
+	performanceAwareFallback: cfgRetryPerformanceAwareFallback,
 	fallbackOn: cfgRetryFallbackOn,
 	rateLimitWalksChain: cfgRetryRateLimitWalksChain,
 	usageAwareFallback: cfgRetryUsageAwareFallback,
