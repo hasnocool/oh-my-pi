@@ -276,7 +276,7 @@ export class RemoteAgentStorage
 		recordModelOutcome: "notify",
 		recordModelToolOutcome: "notify",
 		getModelPerf: "callSync",
-		getModelHealth: "callSync",
+		getModelHealth: "call",
 		setModelCooldown: "notify",
 		getModelCooldown: "callSync",
 		clearModelCooldown: "notify",
