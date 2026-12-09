@@ -196,6 +196,7 @@ function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: Job
 		quietEligible: options?.quietEligible,
 		startTime: options?.startTime,
 		admitted: options?.admitted,
+		workSlotReservationId: options?.workSlotReservationId,
 		outputs: options?.outputs,
 		onRetire: options?.onRetire,
 		id: options?.id,
@@ -220,6 +221,7 @@ function serveManager(
 	subscriptions: PeerCleanups,
 ): RpcServe<AsyncJobManager, AsyncJobManagerProtocol> {
 	const { threadId } = peer;
+	let workSlotCleanupTracked = false;
 	return {
 		hasWidgets: manager => manager.widgets !== undefined,
 		atCapacity: manager => manager.atCapacity,
@@ -250,6 +252,15 @@ function serveManager(
 				threadId,
 				manager.onJobSettled(() => ignoreSettle(listener())),
 			),
+		requestWorkSlot: (manager, poolId, ownerId, poolLimit, onGranted) => {
+			if (!workSlotCleanupTracked) {
+				workSlotCleanupTracked = true;
+				subscriptions.track(threadId, () => manager.cancelWorkSlotsForOwner(String(threadId)));
+			}
+			return manager.requestWorkSlot(poolId, ownerId, poolLimit, onGranted, String(threadId));
+		},
+		cancelWorkSlotRequest: (manager, requestId) => manager.cancelWorkSlotRequest(requestId),
+		releaseWorkSlotReservation: (manager, reservationId) => manager.releaseWorkSlotReservation(reservationId),
 		onJobsChanged: (manager, listener, ids) =>
 			subscriptions.track(
 				threadId,
@@ -258,6 +269,7 @@ function serveManager(
 		register: (manager, type, label, run, options) => {
 			const feed = options?.feed ? new JobFeedMirror(options.feed) : undefined;
 			const opts = mainRegisterOptions(options, feed);
+			if (options?.workSlotReservationId) opts.workSlotOwnerKey = String(threadId);
 			const release = options?.outputs && peer.retain?.();
 			const stop = release && subscriptions.track(threadId, release);
 			if (stop) {
