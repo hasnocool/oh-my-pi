@@ -119,7 +119,7 @@ describe("provider in-flight request limits", () => {
 		registerMockApi();
 		const gated = gatedMock();
 		const first = streamSimple(gated.mock.model, context(), {
-			credentialId: 101,
+			apiKey: async () => ({ apiKey: "nvidia-key-101", credentialId: 101 }),
 			maxInFlightRequests: { tests: 2 },
 			maxInFlightRequestsPerCredential: { tests: 1 },
 		}).result();
@@ -127,7 +127,7 @@ describe("provider in-flight request limits", () => {
 
 		const secondWaiting = nextLimiterWait();
 		const second = streamSimple(gated.mock.model, context(), {
-			credentialId: 101,
+			apiKey: async () => ({ apiKey: "nvidia-key-101", credentialId: 101 }),
 			maxInFlightRequests: { tests: 2 },
 			maxInFlightRequestsPerCredential: { tests: 1 },
 		}).result();
@@ -135,7 +135,7 @@ describe("provider in-flight request limits", () => {
 
 		// A different durable credential id has independent capacity while account 101 is busy.
 		const otherAccount = await streamSimple(gated.mock.model, context(), {
-			credentialId: 202,
+			apiKey: async () => ({ apiKey: "nvidia-key-202", credentialId: 202 }),
 			maxInFlightRequests: { tests: 2 },
 			maxInFlightRequestsPerCredential: { tests: 1 },
 		}).result();
