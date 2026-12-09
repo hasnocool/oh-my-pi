@@ -169,6 +169,63 @@ describe("workpool shared queue", () => {
 		followUps[1]!.finish();
 		await waitForCondition(() => pool.status().items.queued === 0 && pool.status().items.running === 0, "pool drain");
 		expect(pool.status().items.completed).toBe(5);
+	it("cancels only unstarted shared-queue items when the pool closes", async () => {
+		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [SCOUT], projectAgentsDir: null });
+		const session = makeSession({ "task.maxConcurrency": 1 });
+		await runEvalWorkpool(
+			{ op: "create", name: "cancel-queue", agent: "scout", freshAgents: false },
+			{ session },
+		);
+		const pool = WorkPoolRegistry.global().get("Main", "cancel-queue");
+		if (!pool) throw new Error("workpool was not registered");
+
+		vi.spyOn(structured, "reserveStructuredSubagentId").mockResolvedValue("PoolWorkerCancel");
+		const started = Promise.withResolvers<void>();
+		const running = Promise.withResolvers<unknown>();
+		vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async request => {
+			const id = request.identity?.id;
+			if (!id) throw new Error("workpool did not reserve an agent id");
+			AgentRegistry.global().register({
+				id,
+				displayName: id,
+				kind: "sub",
+				parentId: "Main",
+				parentSessionKey: "workpool-test",
+				status: "idle",
+				session: { setWorkPoolYieldItems: async () => {} },
+			} as never);
+			started.resolve();
+			return (await running.promise) as never;
+		});
+
+		await runEvalWorkpool(
+			{ op: "push", name: "cancel-queue", items: ["active", "queued-a", "queued-b"] },
+			{ session },
+		);
+		await started.promise;
+		expect(pool.status().items.running).toBe(1);
+		expect(pool.status().items.queued).toBe(2);
+		expect(pool.close().dropped).toHaveLength(2);
+		expect(pool.status().items.cancelled).toBe(2);
+
+		running.resolve({
+			result: {
+				index: 0,
+				id: "PoolWorkerCancel",
+				agent: "scout",
+				agentSource: "bundled",
+				task: "active",
+				exitCode: 0,
+				output: "ok",
+				truncated: false,
+				durationMs: 1,
+				tokens: 0,
+				requests: 0,
+			},
+		});
+		await waitForCondition(() => pool.status().items.running === 0, "active batch to finish after close");
+		expect(pool.status().items.completed).toBe(1);
+		expect(pool.status().items.cancelled).toBe(2);
 	});
 });
 
