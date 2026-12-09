@@ -5963,24 +5963,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (event.message.role === "assistant") {
 				const assistantMsg = event.message as AssistantMessage;
 				const modelKey = `${assistantMsg.provider}/${assistantMsg.model}`;
-				const requestFailed = assistantMsg.stopReason === "error";
-				const failureText =
-					typeof (assistantMsg as AssistantMessage & { errorMessage?: unknown }).errorMessage === "string"
-						? (assistantMsg as AssistantMessage & { errorMessage: string }).errorMessage
-						: "";
+				// Provider requests, agent-loop refusals and harness failures are distinct
+				// outcomes. Aborted turns are not reliability samples at all.
+				const outcomeEligible =
+					assistantMsg.stopReason !== "aborted" && !assistantMsg.errorFromAgentLoop && !assistantMsg.errorInternal;
+				const requestFailed = outcomeEligible && assistantMsg.stopReason === "error";
+				const requestSucceeded = outcomeEligible && !requestFailed;
+				const failureText = assistantMsg.errorClassificationMessage ?? assistantMsg.errorMessage ?? "";
 				const storage = this.settings.getStorage();
-				storage?.recordModelOutcome(modelKey, {
-					success: !requestFailed,
-					rateLimited:
-						requestFailed &&
-						(/\b429\b|rate.?limit|too many requests|quota exceeded|resource exhausted/i.test(failureText)),
-					contextOverflow:
-						requestFailed &&
-						(/context.{0,24}(?:overflow|length|window|limit)|(?:maximum|max).{0,24}tokens|too many tokens/i.test(
-							failureText,
-						)),
-				});
-				if (!requestFailed) {
+				if (outcomeEligible) {
+					storage?.recordModelOutcome(modelKey, {
+						success: requestSucceeded,
+						rateLimited:
+							requestFailed &&
+							(assistantMsg.errorStatus === 429 ||
+								/rate.?limit|too many requests|quota exceeded|resource exhausted/i.test(failureText)),
+						contextOverflow:
+							requestFailed && AIError.isContextOverflow(assistantMsg, this.model?.contextWindow ?? 0),
+					});
+				}
+				if (requestSucceeded) {
 					storage?.clearModelCooldown(modelKey);
 					this.#modelRegistry.clearSuppressedSelector(modelKey);
 				}
@@ -9718,6 +9720,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// still-cached background-task snapshot from the old conversation must not
 		// survive to be replayed by a focus rebuild in the reset session (#10447).
 		this.#activeToolExecutionUpdates.clear();
+		this.#toolCallModels.clear();
 		this.#runningJobCalls.clear();
 	}
 
