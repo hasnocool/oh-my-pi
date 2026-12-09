@@ -394,6 +394,10 @@ export interface AsyncJobRegisterOptions {
 	queued?: boolean;
 	/** Register the job as backing a foreground call; see {@link AsyncJob.foreground}. */
 	foreground?: boolean;
+	/** Atomically consume a root-scheduler slot reservation for this running job. */
+	workSlotReservationId?: string;
+	/** Internal owner-thread key attached by the root RPC service. */
+	workSlotOwnerKey?: string;
 	/** The process the job runs; see {@link AsyncJob.process}. */
 	process?: AsyncJobProcess;
 	/** See {@link AsyncJob.intent}. */
@@ -426,6 +430,33 @@ export interface AsyncJobRunContext {
 /** A job body: the work {@link AsyncJobManagerApi.register} runs and tracks. */
 export type AsyncJobRun = (ctx: AsyncJobRunContext) => Promise<string | AsyncJobRunResult>;
 
+/** Callback invoked on the requesting thread after the root grants a work slot. */
+export type WorkSlotGranted = (reservationId: string) => void | Promise<void>;
+
+interface WorkSlotRequest {
+	id: string;
+	poolId: string;
+	ownerId: string;
+	ownerKey: string;
+	onGranted: WorkSlotGranted;
+	status: "queued" | "reserved";
+	reservationId?: string;
+}
+
+interface WorkSlotPool {
+	ownerId: string;
+	limit: number;
+	active: number;
+	pending: string[];
+}
+
+interface WorkSlotReservation {
+	requestId: string;
+	poolId: string;
+	ownerId: string;
+	ownerKey: string;
+}
+
 /**
  * The job surface sessions, tools and subagents use on their root's manager.
  * {@link AsyncJobManager} implements it on the root's thread; a subagent worker
@@ -451,6 +482,12 @@ export interface AsyncJobManagerApi {
 	 * background, had its result consumed, or was evicted. Pass ids to watch only those jobs.
 	 */
 	onJobsChanged(listener: () => void, ids?: readonly string[]): () => void;
+	/** Queue work fairly across pools and invoke the callback on the requesting thread when admitted. */
+	requestWorkSlot(poolId: string, ownerId: string, poolLimit: number, onGranted: WorkSlotGranted): string;
+	/** Cancel a pending request or release its unconsumed reservation. */
+	cancelWorkSlotRequest(requestId: string): boolean;
+	/** Release a granted reservation that could not be turned into a job. */
+	releaseWorkSlotReservation(reservationId: string): boolean;
 	/** Start tracking `run` as a job; returns its id. */
 	register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string;
 	/** Deliver an already-completed result without consuming a running-job slot. */
@@ -603,6 +640,16 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	widgets: JobWidgetRegistry | undefined;
 	readonly #settleListeners = new Set<() => void>();
 	readonly #changeListeners = new Set<(id: string) => void>();
+	/** Root-owned fair scheduler state. Queues are FIFO within a pool and pools rotate round-robin. */
+	readonly #workSlotPools = new Map<string, WorkSlotPool>();
+	readonly #workSlotPoolOrder: string[] = [];
+	readonly #workSlotRequests = new Map<string, WorkSlotRequest>();
+	readonly #workSlotReservations = new Map<string, WorkSlotReservation>();
+	readonly #workSlotJobs = new Map<string, { poolId: string; ownerKey: string }>();
+	#workSlotCursor = 0;
+	#nextWorkSlotRequest = 1;
+	#nextWorkSlotReservation = 1;
+	#workSlotDispatchScheduled = false;
 
 	/**
 	 * Calls `listener` whenever a job settles (completed, failed or cancelled), so
@@ -691,20 +738,183 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	get availableSlots(): number {
 		if (this.#disposed) return 0;
-		let available = this.#maxRunningJobs;
+		let available = this.#maxRunningJobs - this.#workSlotReservations.size;
 		for (const job of this.#jobs.values()) {
 			if (job.status === "running" && !job.queued) available--;
 		}
 		return Math.max(0, available);
 	}
 
+	/**
+	 * Admit work from many worker-local pools through one root-owned FIFO/round-robin
+	 * scheduler. The callback always runs on a later turn, never inside the requesting
+	 * worker's synchronous RPC, and receives a reservation that register() consumes.
+	 */
+	requestWorkSlot(
+		poolId: string,
+		ownerId: string,
+		poolLimit: number,
+		onGranted: WorkSlotGranted,
+		ownerKey = "main",
+	): string {
+		if (this.#disposed) throw new Error("Async job manager is disposed");
+		if (!poolId.trim()) throw new Error("Work slot pool id must not be empty");
+		const limit = Number.isFinite(poolLimit)
+			? Math.max(1, Math.floor(poolLimit))
+			: Number.MAX_SAFE_INTEGER;
+		let pool = this.#workSlotPools.get(poolId);
+		if (!pool) {
+			pool = { ownerId, limit, active: 0, pending: [] };
+			this.#workSlotPools.set(poolId, pool);
+			this.#workSlotPoolOrder.push(poolId);
+		} else if (pool.ownerId !== ownerId) {
+			throw new Error(`Work slot pool "${poolId}" is already owned by another session`);
+		} else {
+			pool.limit = limit;
+		}
+		const id = `work-slot-request-${this.#nextWorkSlotRequest++}`;
+		const request: WorkSlotRequest = { id, poolId, ownerId, ownerKey, onGranted, status: "queued" };
+		this.#workSlotRequests.set(id, request);
+		pool.pending.push(id);
+		this.#scheduleWorkSlotDispatch();
+		return id;
+	}
+
+	cancelWorkSlotRequest(requestId: string): boolean {
+		const request = this.#workSlotRequests.get(requestId);
+		if (!request) return false;
+		if (request.status === "reserved" && request.reservationId) {
+			return this.releaseWorkSlotReservation(request.reservationId);
+		}
+		this.#workSlotRequests.delete(requestId);
+		const pool = this.#workSlotPools.get(request.poolId);
+		if (pool) pool.pending = pool.pending.filter(id => id !== requestId);
+		this.#pruneWorkSlotPool(request.poolId);
+		this.#scheduleWorkSlotDispatch();
+		return true;
+	}
+
+	releaseWorkSlotReservation(reservationId: string): boolean {
+		const reservation = this.#workSlotReservations.get(reservationId);
+		if (!reservation) return false;
+		this.#workSlotReservations.delete(reservationId);
+		this.#workSlotRequests.delete(reservation.requestId);
+		const pool = this.#workSlotPools.get(reservation.poolId);
+		if (pool) pool.active = Math.max(0, pool.active - 1);
+		this.#pruneWorkSlotPool(reservation.poolId);
+		this.#scheduleWorkSlotDispatch();
+		return true;
+	}
+
+	/** Drop pending requests and unconsumed reservations when their worker exits. */
+	cancelWorkSlotsForOwner(ownerKey: string): void {
+		for (const request of this.#workSlotRequests.values()) {
+			if (request.ownerKey === ownerKey) this.cancelWorkSlotRequest(request.id);
+		}
+	}
+
+	#scheduleWorkSlotDispatch(): void {
+		if (this.#disposed || this.#workSlotDispatchScheduled) return;
+		this.#workSlotDispatchScheduled = true;
+		setImmediate(() => {
+			this.#workSlotDispatchScheduled = false;
+			this.#dispatchWorkSlots();
+		});
+	}
+
+	#nextWorkSlotPool(): string | undefined {
+		const count = this.#workSlotPoolOrder.length;
+		for (let offset = 0; offset < count; offset++) {
+			const index = (this.#workSlotCursor + offset) % count;
+			const poolId = this.#workSlotPoolOrder[index];
+			if (!poolId) continue;
+			const pool = this.#workSlotPools.get(poolId);
+			if (!pool || pool.pending.length === 0 || pool.active >= pool.limit) continue;
+			this.#workSlotCursor = (index + 1) % count;
+			return poolId;
+		}
+		return undefined;
+	}
+
+	#dispatchWorkSlots(): void {
+		while (!this.#disposed && this.availableSlots > 0) {
+			const poolId = this.#nextWorkSlotPool();
+			if (!poolId) return;
+			const pool = this.#workSlotPools.get(poolId);
+			const requestId = pool?.pending.shift();
+			const request = requestId ? this.#workSlotRequests.get(requestId) : undefined;
+			if (!pool || !request || request.status !== "queued") continue;
+			const reservationId = `work-slot-reservation-${this.#nextWorkSlotReservation++}`;
+			request.status = "reserved";
+			request.reservationId = reservationId;
+			pool.active++;
+			this.#workSlotReservations.set(reservationId, {
+				requestId: request.id,
+				poolId,
+				ownerId: request.ownerId,
+				ownerKey: request.ownerKey,
+			});
+			// Run after the current RPC stack has returned; invoking a worker callback
+			// inline here would deadlock its callSync(requestWorkSlot) caller.
+			setImmediate(() => {
+				if (!this.#workSlotReservations.has(reservationId)) return;
+				Promise.resolve(request.onGranted(reservationId)).catch(error => {
+					logger.warn("Work slot grant callback failed", {
+						pool: poolId,
+						request: request.id,
+						error: error instanceof Error ? error.message : String(error),
+					});
+					this.releaseWorkSlotReservation(reservationId);
+				});
+			});
+		}
+	}
+
+	#consumeWorkSlotReservation(reservationId: string, jobId: string, ownerKey?: string): boolean {
+		const reservation = this.#workSlotReservations.get(reservationId);
+		if (!reservation || (ownerKey !== undefined && reservation.ownerKey !== ownerKey)) return false;
+		this.#workSlotReservations.delete(reservationId);
+		this.#workSlotRequests.delete(reservation.requestId);
+		this.#workSlotJobs.set(jobId, { poolId: reservation.poolId, ownerKey: reservation.ownerKey });
+		// Keep pool.active unchanged: the running job takes over the reservation.
+		return true;
+	}
+
+	#releaseWorkSlotJob(jobId: string): void {
+		const entry = this.#workSlotJobs.get(jobId);
+		if (!entry) return;
+		this.#workSlotJobs.delete(jobId);
+		const pool = this.#workSlotPools.get(entry.poolId);
+		if (pool) pool.active = Math.max(0, pool.active - 1);
+		this.#pruneWorkSlotPool(entry.poolId);
+		this.#scheduleWorkSlotDispatch();
+	}
+
+	#pruneWorkSlotPool(poolId: string): void {
+		const pool = this.#workSlotPools.get(poolId);
+		if (pool && pool.active === 0 && pool.pending.length === 0) this.#workSlotPools.delete(poolId);
+	}
+
 	register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string {
 		if (this.#disposed) {
 			throw new Error(options?.parentJob ? RETIRED_SHELL_PARENT : "Async job manager is disposed");
 		}
-		// Queued jobs hold no execution slot yet — only count jobs that are
-		// actually running so a large parked batch cannot starve registration.
-		if (!options?.queued && !options?.admitted && this.atCapacity) {
+		const reservation = options?.workSlotReservationId
+			? this.#workSlotReservations.get(options.workSlotReservationId)
+			: undefined;
+		if (options?.workSlotReservationId && !reservation) {
+			throw new Error("Work slot reservation is missing, expired, or already consumed");
+		}
+		if (
+			reservation &&
+			((options?.workSlotOwnerKey !== undefined && reservation.ownerKey !== options.workSlotOwnerKey) ||
+				(options?.ownerId !== undefined && reservation.ownerId !== options.ownerId))
+		) {
+			throw new Error("Work slot reservation does not belong to this worker session");
+		}
+		// Queued jobs hold no execution slot yet. A valid reservation already owns
+		// one and is transferred atomically to this job below.
+		if (!options?.queued && !options?.admitted && !reservation && this.atCapacity) {
 			const maxRunningJobs = this.#maxRunningJobs;
 			// Subagents' jobs share this cap but are not listed to their parent: name who holds the slots.
 			throw new Error(
@@ -768,6 +978,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		};
 		this.#jobs.set(id, job);
 		this.#evicted.delete(id);
+		if (reservation && options?.workSlotReservationId) {
+			if (!this.#consumeWorkSlotReservation(options.workSlotReservationId, id, options.workSlotOwnerKey)) {
+				this.#jobs.delete(id);
+				throw new Error("Work slot reservation was consumed concurrently");
+			}
+		}
 		if (options?.onRetire) this.#retire.set(id, options.onRetire);
 		job.promise = (async () => {
 			try {
@@ -826,6 +1042,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				}
 			}
 			this.#notifyJobsChanged(id);
+			} finally {
+				this.#releaseWorkSlotJob(id);
+			}
 		})();
 
 		this.#notifyJobsChanged(id);
@@ -1335,6 +1554,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	async dispose(options?: { timeoutMs?: number }): Promise<boolean> {
 		this.#disposed = true;
+		for (const request of [...this.#workSlotRequests.values()]) this.cancelWorkSlotRequest(request.id);
+		for (const reservationId of [...this.#workSlotReservations.keys()]) this.releaseWorkSlotReservation(reservationId);
+		this.#workSlotPools.clear();
+		this.#workSlotPoolOrder.length = 0;
+		this.#workSlotJobs.clear();
 		this.#clearEvictionTimers();
 		this.#closeJobs(undefined, this.#interactive, ASYNC_JOB_MANAGER_SHUTDOWN_REASON);
 		const timeoutMs = Math.max(options?.timeoutMs ?? 3_000, 0);
