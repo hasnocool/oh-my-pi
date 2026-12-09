@@ -70,6 +70,36 @@ The credential selector already supports durable credential IDs, session affinit
 
 Per-credential stream admission is separate from account selection and credential cooldowns. A session keeps its selected account, while the stream limiter allows different stored NVIDIA credentials to serve concurrently and queues overlapping requests for the same credential. Both the provider-wide and credential-wide slots are released on completion, error, or abort.
 
+## Free-first quality routing and paid escalation
+
+The example enables `retry.qualityAwareFallback: true`. It reuses the live `ModelRegistry` catalog; it does not create a second model list. When retry recovery is walking a configured fallback chain, the router also considers explicitly free chat models already discovered for Ollama, llama.cpp, LM Studio, Apple Foundation Models, OpenRouter and NVIDIA. Candidates must satisfy the catalog's text/context/tool compatibility checks. Unknown prices are not treated as free. Hugging Face models enter the free tier only when their catalog metadata explicitly classifies them as free; otherwise they remain unknown/paid candidates.
+
+Free models are preferred until task-validation evidence justifies a more expensive candidate. The session records outcomes for recognized `bash` test, typecheck, lint and build commands against the model that issued them. It stores only the model id, validator kind and pass/fail result; it does not store the command, output, source files or prompt. At least three validator observations are required before a model receives a measured task-quality score. A demonstrated pattern of free-model validation failures can move a paid candidate ahead of that model, while an unmeasured paid model does not outrank an unmeasured free model just because it is faster.
+
+This is historical model-level evidence, not a general intelligence detector and not a per-task correctness oracle. It currently learns from explicit deterministic validators; it does not score ordinary prose answers or infer quality from the model's own confidence. The policy runs when retry recovery is walking a configured fallback chain; it does not silently replace the model at the start of every task.
+
+The example includes these paid escalation candidates at the end of its NVIDIA chains:
+
+| Provider | Lower-cost fallback | Stronger fallback |
+| --- | --- | --- |
+| GLM (`zai`) | `glm-5.3-flash` | `glm-5.3` |
+| DeepSeek (`deepseek`) | `deepseek-flash` | `deepseek-v4-pro` |
+
+Authenticate each provider through its existing OMP login flow (`omp login zai` and `omp login deepseek`) or the documented `ZAI_API_KEY` / `DEEPSEEK_API_KEY` environment variables. Their existing catalog pricing, capabilities and provider transports are reused.
+
+### Paid spending safeguards
+
+`retry.paidFallback` has three modes:
+
+- `disabled` (default): paid and unknown-price fallback candidates are skipped.
+- `confirm`: each paid escalation requires a positive `session.maxCost` and an interactive approval callback installed by the host. If that confirmation surface is unavailable, escalation fails closed and the router continues with free candidates or reports that none remain.
+- `auto`: paid fallback is allowed without a per-escalation prompt, but only when the user explicitly enables it and sets a positive `session.maxCost`.
+
+The example selects `confirm`. The existing session-tree `CostGate` remains the spend meter for parent and subagent calls; no second budget ledger is added. The gate checks accrued provider usage and stops subsequent model calls once the configured ceiling has been reached. **It is not a mathematically strict per-request hard cap:** the cost of the next generation is not known exactly before it finishes, so one in-flight generation can push recorded spend beyond `session.maxCost`. Treat the value as a stop threshold and set it with an adequate margin.
+
+If the current host does not install an interactive paid-fallback confirmer, `confirm` mode will not spend money. This behavior is intentional: the absence of a UI approval surface must never become implicit consent.
+
+
 ## Conservative concurrency, health telemetry and retry policy
 
 The example sets `providers.maxInFlightRequests.nvidia: 6` and `providers.maxInFlightRequestsPerCredential.nvidia: 1`. This permits up to six NVIDIA streams in total while allowing only one active stream per stored credential row. The account-scoped slot uses the durable credential row ID, never the API key, and is shared across local OMP processes through the existing daemon slot broker. With fewer than six usable stored accounts, the provider-wide ceiling remains six but the per-credential cap still applies.
@@ -91,9 +121,9 @@ The scheduler does not start idle workers just to fill a configured quota. It cr
 This is local execution concurrency, not NVIDIA API concurrency. The NVIDIA profile still sets `providers.maxInFlightRequests.nvidia: 1`, so only one NVIDIA request at a time can pass the provider limiter across the process. Four worker threads can run separate local subagent orchestration, file work, and other non-NVIDIA activity, but NVIDIA model calls queue behind that limit. Increase the provider limit separately only after measuring your account's real endpoint capacity, rate limits, and latency; raising worker count alone does not increase the NVIDIA request allowance.
 
 
-The NVIDIA profile opts into `retry.performanceAwareFallback: true`. This extends the existing `AgentStorage` SQLite database rather than creating a second store. Request success/failure, recognized rate-limit and context-overflow categories, and completed tool-call outcomes are recorded without prompts, response bodies, or provider error text. The existing TPS/TTFT measurements remain the source for speed signals.
+The NVIDIA profile opts into both `retry.performanceAwareFallback: true` and `retry.qualityAwareFallback: true`. Both extend the existing `AgentStorage` SQLite database rather than creating a second store. Request success/failure, recognized rate-limit and context-overflow categories, completed tool-call outcomes, and deterministic validator outcomes are recorded separately without prompts, response bodies, command text, or provider error text. Existing TPS/TTFT aggregates remain the source for speed signals.
 
-Configured fallback order remains the prior: ranking is activated only for an all-NVIDIA chain after at least two candidates have five recorded requests. Reliability and tool success carry more weight than throughput; low-confidence candidates stay close to their authored chain position. This is a ranking aid, not a quota oracle or guarantee of model quality.
+Performance-only ranking continues to affect all-NVIDIA chains. Quality-aware ranking may compare catalog-compatible candidates across providers, with explicit free/included pricing preferred until sufficient validator evidence justifies a stronger paid option. This is an adaptive ranking aid, not a quota oracle or a guarantee that a model will solve a new task.
 
 Rate-limit cooldowns continue to use OMP's existing registry suppression and retry-after handling, with the expiry persisted in the existing shared `agent.db` so a process restart does not immediately retry an endpoint known to be unavailable. Worker telemetry is forwarded through OMP's existing main-thread storage RPC; workers do not open their own SQLite connections.
 
