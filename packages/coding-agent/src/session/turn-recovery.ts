@@ -2116,10 +2116,10 @@ export class TurnRecovery {
 	}
 
 	/** Checks whether a fallback selector remains in cooldown. */
-	isRetryFallbackSelectorSuppressed(selector: RetryFallbackSelector): boolean {
+	async isRetryFallbackSelectorSuppressed(selector: RetryFallbackSelector): Promise<boolean> {
 		if (this.#host.modelRegistry.isSelectorSuppressed(selector.raw)) return true;
 		const modelKey = `${selector.provider}/${selector.id}`;
-		const cooldownUntil = this.#host.settings.getStorage()?.getModelCooldown(modelKey);
+		const cooldownUntil = await this.#host.settings.getStorage()?.getModelCooldown(modelKey);
 		if (cooldownUntil === undefined) return false;
 		// Rehydrate the existing in-memory suppression map from the shared persistent cooldown.
 		this.#host.modelRegistry.suppressSelector(selector.raw, cooldownUntil);
@@ -2607,7 +2607,7 @@ export class TurnRecovery {
 					? rankModelCandidates(configuredCandidates, performance, health)
 					: configuredCandidates;
 			for (const selector of candidates) {
-				if (this.isRetryFallbackSelectorSuppressed(selector)) continue;
+				if (await this.isRetryFallbackSelectorSuppressed(selector)) continue;
 				// A refusal walk visits any one model at most once per turn. Without this a
 				// pair of chains naming each other alternates: each hop is a model the walk
 				// has already been refused on, and the budget no longer stops it.
