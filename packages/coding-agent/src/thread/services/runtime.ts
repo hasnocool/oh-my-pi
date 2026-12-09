@@ -115,7 +115,13 @@ const serveAgentStorage: RpcServe<AgentStorage, AgentStorageProtocol> = {
 	recordModelUsage: (storage, modelKey) => storage.recordModelUsage(modelKey),
 	getModelUsageOrder: storage => storage.getModelUsageOrder(),
 	recordModelPerf: (storage, modelKey, sample, serviceTier) => storage.recordModelPerf(modelKey, sample, serviceTier),
+	recordModelOutcome: (storage, modelKey, sample) => storage.recordModelOutcome(modelKey, sample),
+	recordModelToolOutcome: (storage, modelKey, succeeded) => storage.recordModelToolOutcome(modelKey, succeeded),
 	getModelPerf: storage => storage.getModelPerf(),
+	getModelHealth: storage => storage.getModelHealth(),
+	setModelCooldown: (storage, modelKey, untilMs) => storage.setModelCooldown(modelKey, untilMs),
+	getModelCooldown: (storage, modelKey) => storage.getModelCooldown(modelKey),
+	clearModelCooldown: (storage, modelKey) => storage.clearModelCooldown(modelKey),
 	claimNotice: (storage, key, expiresAtMs) => storage.claimNotice(key, expiresAtMs),
 };
 
