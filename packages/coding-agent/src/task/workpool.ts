@@ -135,7 +135,7 @@ export class WorkPool {
 	#lastCardTs = 0;
 	#dispatchChain: Promise<void> = Promise.resolve();
 	#poolJobStarted = false;
-	readonly #dispatchRequests = new Map<string, { items: WorkPoolItem[]; agent?: WorkPoolAgent; reservationId?: string }>();
+	readonly #dispatchRequests = new Map<string, { items: WorkPoolItem[]; agent?: WorkPoolAgent }>();
 	readonly #reservedAgents = new Set<string>();
 	readonly #drainWaiters: PromiseWithResolvers<void>[] = [];
 	/** Pending items belong to the pool, not to the agent that happened to be busy when they arrived. */
@@ -350,7 +350,6 @@ export class WorkPool {
 			manager?.releaseWorkSlotReservation(reservationId);
 			return;
 		}
-		request.reservationId = reservationId;
 		let reservedAgent = request.agent;
 		try {
 			if (this.closed || request.items.some(item => item.status !== "queued")) {
