@@ -144,6 +144,50 @@ describe("AsyncJobManager", () => {
 		}
 	});
 
+	test("admits pools round-robin without exceeding the root reservation capacity", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 2, retentionMs: 0 });
+		const labels = ["a1", "a2", "b1", "b2"] as const;
+		const gates = new Map(labels.map(label => [label, Promise.withResolvers<void>()]));
+		const grants: string[] = [];
+		try {
+			manager.requestWorkSlot("pool-a", "Main", 2, async () => {
+				grants.push("a1");
+				await gates.get("a1")!.promise;
+			});
+			manager.requestWorkSlot("pool-a", "Main", 2, async () => {
+				grants.push("a2");
+				await gates.get("a2")!.promise;
+			});
+			manager.requestWorkSlot("pool-b", "Main", 2, async () => {
+				grants.push("b1");
+				await gates.get("b1")!.promise;
+			});
+			manager.requestWorkSlot("pool-b", "Main", 2, async () => {
+				grants.push("b2");
+				await gates.get("b2")!.promise;
+			});
+
+			await waitForCondition(() => grants.length === 2);
+			expect(grants).toEqual(["a1", "b1"]);
+			expect(manager.availableSlots).toBe(0);
+
+			gates.get("a1")!.resolve();
+			await waitForCondition(() => grants.length === 3);
+			expect(grants).toEqual(["a1", "b1", "a2"]);
+			expect(manager.availableSlots).toBe(0);
+
+			gates.get("b1")!.resolve();
+			await waitForCondition(() => grants.length === 4);
+			expect(grants).toEqual(["a1", "b1", "a2", "b2"]);
+			gates.get("a2")!.resolve();
+			gates.get("b2")!.resolve();
+			await waitForCondition(() => manager.availableSlots === 2);
+		} finally {
+			for (const gate of gates.values()) gate.resolve();
+			await manager.dispose();
+		}
+	});
+
 	test("only the requesting worker can cancel or release its work-slot reservation", async () => {
 		const manager = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 0 });
 		const callbackStarted = Promise.withResolvers<string>();
