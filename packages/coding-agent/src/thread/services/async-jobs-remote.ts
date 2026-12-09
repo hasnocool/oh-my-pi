@@ -259,6 +259,9 @@ export class RemoteAsyncJobManager
 	extends remoteClass<AsyncJobManagerProtocol>()({
 		atCapacity: "get",
 		availableSlots: "get",
+		requestWorkSlot: "callSync",
+		cancelWorkSlotRequest: "callSync",
+		releaseWorkSlotReservation: "callSync",
 		latestGeneration: "get",
 		retireShellJob: "callSync",
 		notifyJob: "notify",
@@ -357,6 +360,7 @@ export class RemoteAsyncJobManager
 			quietEligible: options?.quietEligible,
 			startTime: options?.startTime,
 			admitted: options?.admitted,
+			workSlotReservationId: options?.workSlotReservationId,
 			onRetire: local
 				? () => {
 						this.#local.delete(row.generation);
