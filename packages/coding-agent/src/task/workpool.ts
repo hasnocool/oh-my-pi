@@ -378,25 +378,24 @@ export class WorkPool {
 		this.#notifyDrained();
 	}
 
-	async #spawn(item: WorkPoolItem): Promise<void> {
+	async #spawn(items: WorkPoolItem[], reservationId: string): Promise<void> {
+		const manager = this.session.asyncJobManager;
 		const index = this.#nextAgentIndex++;
 		const id = await reserveStructuredSubagentId(this.session, { label: `${this.name}-${index}` });
-		if (this.closed || item.status !== "queued") return;
-		const agent: WorkPoolAgent = { id, index, state: "running", turns: 0 };
-		item.agentId = id;
-		this.agents.push(agent);
-		this.#card("spawned", id, `[${item.id}] ${item.text}`);
-		this.#drain(agent, [item]);
-	}
-
-	#drain(agent: WorkPoolAgent, initialItems?: WorkPoolItem[]): void {
-		if (this.closed) {
-			agent.state = "idle";
-			this.#notifyDrained();
+		if (this.closed || items.some(item => item.status !== "queued")) {
+			manager?.releaseWorkSlotReservation(reservationId);
 			return;
 		}
-		const items = initialItems ?? this.#takePendingBatch();
-		if (items.length === 0) {
+		const agent: WorkPoolAgent = { id, index, state: "running", turns: 0 };
+		this.agents.push(agent);
+		this.#card("spawned", id, items.map(item => `[${item.id}] ${item.text}`).join("\n"));
+		this.#drain(agent, items, reservationId);
+	}
+
+	#drain(agent: WorkPoolAgent, items: WorkPoolItem[], reservationId: string): void {
+		const manager = this.session.asyncJobManager;
+		if (this.closed || items.some(item => item.status !== "queued")) {
+			manager?.releaseWorkSlotReservation(reservationId);
 			agent.state = "idle";
 			this.#notifyDrained();
 			return;
