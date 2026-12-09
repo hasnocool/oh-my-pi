@@ -157,6 +157,37 @@ describe("InteractiveMode vibe mode toggle", () => {
 		return { calls, hung: hung.promise };
 	}
 
+	it("installs a paid-fallback approval dialog with budget and catalog pricing", async () => {
+		const install = vi.spyOn(AgentSession.prototype, "setUsageFallbackConfirmer");
+		const { mode } = openMode(["read"]);
+		const confirmer = install.mock.calls.at(-1)?.[0];
+		expect(confirmer).toBeDefined();
+		const dialog = vi.spyOn(mode, "showHookConfirm").mockResolvedValue(true);
+		const controller = new AbortController();
+
+		const approved = await confirmer!(
+			{
+				from: "nvidia/nemotron-free",
+				to: "deepseek/deepseek-v4-pro",
+				remainingPercent: undefined,
+				reason: "paid-escalation",
+				budgetUsd: 2,
+				catalogRatesPerMillion: { input: 1.32, output: 3.96 },
+			},
+			controller.signal,
+		);
+
+		expect(approved).toBe(true);
+		expect(dialog).toHaveBeenCalledWith(
+			"Allow paid model escalation?",
+			expect.stringContaining("Session spend ceiling: 2.00 USD"),
+			{ signal: controller.signal },
+		);
+		expect(dialog.mock.calls[0]?.[1]).toContain("deepseek/deepseek-v4-pro");
+		expect(dialog.mock.calls[0]?.[1]).toContain("input $1.3200 USD");
+		expect(dialog.mock.calls[0]?.[1]).toContain("output $3.9600 USD");
+	});
+
 	it.each<{ name: string; builtIns: string[]; inVibe: string[] }>([
 		{ name: "preserves the parent Todo tool", builtIns: ["read", "todo"], inVibe: ["read", "todo"] },
 		{ name: "keeps a same-named non-built-in Todo tool unavailable", builtIns: ["read"], inVibe: ["read"] },
