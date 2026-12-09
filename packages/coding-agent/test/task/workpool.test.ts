@@ -260,6 +260,38 @@ describe("WorkPool dispatch", () => {
 		await finishPool(session, workpool);
 	});
 
+	it("cancels queued pool items while global capacity is unavailable without leaving waiters behind", async () => {
+		const session = makeSession([], 2, false, undefined, 1);
+		const manager = session.asyncJobManager!;
+		const blocker = Promise.withResolvers<void>();
+		const blockerId = manager.register(
+			"task",
+			"cancel-capacity-blocker",
+			async () => {
+				await blocker.promise;
+				return "released";
+			},
+			{ id: "cancel-capacity-blocker", ownerId: "Main" },
+		);
+		const workpool = pool(session, "cancel-capacity");
+		workpool.push(["one", "two"]);
+		await until(() => workpool.items.every(item => item.status === "queued"));
+		expect(workpool.agents).toHaveLength(0);
+
+		expect(manager.cancel(workpool.name, { ownerId: "Main" })).toBe(true);
+		await manager.getJob(workpool.name)!.promise;
+		expect(workpool.closed).toBe(true);
+		expect(workpool.items.map(item => item.status)).toEqual(["cancelled", "cancelled"]);
+		expect(workpool.peek().pending).toBe(0);
+		expect(workpool.agents).toHaveLength(0);
+
+		// Releasing the unrelated blocker after cancellation must not resurrect
+		// queued work or invoke a stale scheduler listener.
+		blocker.resolve();
+		await manager.getJob(blockerId)!.promise;
+		expect(workpool.items.map(item => item.status)).toEqual(["cancelled", "cancelled"]);
+	});
+
 	it("returns an unstarted batch to the queue when another pool wins the final run slot", async () => {
 		const session = makeSession([], 2);
 		const manager = session.asyncJobManager!;
