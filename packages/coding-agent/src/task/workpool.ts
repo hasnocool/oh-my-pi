@@ -31,7 +31,7 @@ export interface WorkPoolItem {
 	status: "queued" | "running" | "completed" | "failed" | "cancelled";
 }
 
-/** Keep-alive subagent and its queued work within a pool. */
+/** Keep-alive subagent session; unassigned work stays in the pool-wide queue. */
 export interface WorkPoolAgent {
 	id: string;
 	index: number;
@@ -238,7 +238,7 @@ export class WorkPool {
 		if (this.closed || item.status !== "queued") return;
 		const queue = this.freshAgents ? this.#freshQueue : this.#pendingQueue;
 		queue.push(item);
-		if (this.freshAgents) this.#card("queued", this.name, `[${item.id}] ${item.text}`);
+		this.#card("queued", this.name, `[${item.id}] ${item.text}`);
 		this.#scheduleDispatch();
 	}
 
@@ -600,6 +600,7 @@ export class WorkPool {
 			agents: this.agents.map(agent => ({
 				id: agent.id,
 				state: agent.state,
+				// Pending items are visible in the pool-level items.queued count, not owned by agents.
 				queued: 0,
 				turns: agent.turns,
 				...(agent.contextTokens !== undefined ? { contextTokens: agent.contextTokens } : {}),
