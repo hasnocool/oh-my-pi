@@ -46,6 +46,28 @@ NVIDIA_MODEL=z-ai/glm-5.3-flash bash examples/nvidia-nim-free/smoke-test.sh
 
 The sample uses the provider's native `nvidia` ID, so do not add a second custom provider with the same endpoint. Keep the key in OMP's credential store or an environment variable, never in `models.yml` or a committed file.
 
+## Multiple NVIDIA accounts and credential rotation
+
+NVIDIA multi-account rotation uses OMP's existing encrypted credential store and API-key selection/rotation pipeline. It does not need a second credential database or a separate NVIDIA-specific key manager.
+
+To add multiple NVIDIA accounts, run the login flow once for each distinct API key:
+
+```bash
+omp login nvidia
+# Paste the first account's key.
+omp login nvidia
+# Paste the second account's key.
+# Repeat for each additional account (up to the six accounts in this profile).
+```
+
+Each distinct login key is retained as its own credential row. Re-entering the same key is idempotent; it reuses that row instead of creating a duplicate. The stored credential pool is not limited to six rows, but this profile's intended operating target is six accounts.
+
+**Do not set `NVIDIA_API_KEY` in the environment when expecting stored-account rotation.** Runtime, configuration, and environment API-key overrides take precedence over stored credentials and therefore bypass the multi-account pool. Remove any such override when using the login-managed pool. Never put the keys in `config.yml`, `models.yml`, shell history, or source control.
+
+Each session remains sticky to its selected account during normal operation. When the existing auth-recovery layer classifies an error as an account/credential usage limit, it blocks that credential independently and selects an available sibling. Authentication failures and quota blocks are treated separately from transient provider overload and invalid model/request errors; only errors classified as credential/account scoped should rotate the key. If every account is blocked, normal retry/backoff and model fallback take over.
+
+The credential selector already supports durable credential IDs, session affinity, round-robin/hash-based initial assignment, independent credential blocks, and API-key rotation. Regression tests cover six distinct NVIDIA logins and a single session rotating through all six stored keys.
+
 ## Conservative concurrency, health telemetry and retry policy
 
 The profile sets `providers.maxInFlightRequests.nvidia: 1` so simultaneous main-agent and subagent calls do not immediately compete against the same shared endpoint allowance. The setting is shared across local OMP processes using the same config root. Increase it to `2` only after monitoring real usage and error rates.
