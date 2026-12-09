@@ -9,19 +9,19 @@ This profile tunes the existing `nvidia` provider in oh-my-pi for NVIDIA-hosted 
 | Default / vision | `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b` | Main agent, code changes, tool use, planning with images; 262K context. |
 | Slow / plan | `nvidia/z-ai/glm-5.3-flash` | Alternate reasoning/planning route with image input, tool calling and 1M context. |
 | Task | `nvidia/nvidia/nemotron-3.5-lightning-30b-a3b` | Faster delegated work; 1M context and function calling. |
-| Smol / commit | `nvidia/nvidia/nemotron-3.5-bolt-e4b` | Short, bounded text tasks and commit summaries; reasoning intentionally disabled in this profile. |
+| Smol / commit | `nvidia/nvidia/nemotron-3.5-bolt-e4b` | Short, bounded text tasks and commit summaries; the model supports reasoning but this profile disables its thinking path for speed. |
 | Fallback | `nvidia/minimaxai/minimax-m3.1-flash` | Additional coding/agentic option with image input and function calling. |
 
 All model IDs above are the publisher/model IDs accepted by NVIDIA's Chat Completions endpoint. OMP's selector prefixes the provider ID as well, which is why a model such as Nemotron appears as `nvidia/nvidia/nemotron-...` in `config.yml`.
 
 The profile deliberately caps the normal context window below the largest advertised context for Super VL, GLM Flash and Lightning. Their larger context sizes are retained as opt-in `maxContextWindow` values, so long-context requests can be enabled when needed instead of making every ordinary turn carry a huge context budget.
 
-NVIDIA's own Nemotron examples use model-specific `chat_template_kwargs.enable_thinking` fields. The model entries use `compat.extraBody` and disable the generic `reasoning_effort` field for these models, rather than assuming every OpenAI-compatible NIM model implements the same reasoning dialect.
+NVIDIA's own Nemotron examples use model-specific `chat_template_kwargs.enable_thinking` fields. The Nemotron entries use `compat.extraBody` for the documented chat-template flags; the profile disables generic `reasoning_effort` for entries whose NVIDIA request examples do not use that field, rather than assuming every OpenAI-compatible NIM model implements the same reasoning dialect.
 
 ## Availability caveats
 
-- NVIDIA's current catalog labels Kimi K3.1 Pro as having a Free Endpoint, but its model page currently says programmatic API access is unavailable and the endpoint is preview/playground-only. It is intentionally not included.
-- Mistral Large 4 currently carries a near-term deprecation notice in the catalog. Avoid building a stable default around it.
+- At the time this profile was prepared, NVIDIA's catalog labelled Kimi K3.1 Pro as having a Free Endpoint, but its model page said programmatic API access was unavailable and the endpoint was preview/playground-only. It is intentionally not included.
+- At preparation time, Mistral Large 4 carried a near-term deprecation notice in the catalog. Avoid building a stable default around it.
 - Step 5 Preview is callable and supports function tools, but NVIDIA labels it a preview and marks structured output unsupported. Keep it as an experimental manual model rather than making it a default fallback.
 - A "Free Endpoint" label is not a promise of unlimited throughput or permanent availability. Limits and availability can vary by model and account. This profile starts at one in-flight NVIDIA request; raise it only after measuring your own account's response headers, failures and latency.
 
@@ -50,7 +50,7 @@ The sample uses the provider's native `nvidia` ID, so do not add a second custom
 
 The profile sets `providers.maxInFlightRequests.nvidia: 1` so simultaneous main-agent and subagent calls do not immediately compete against the same shared endpoint allowance. The setting is shared across local OMP processes using the same config root. Increase it to `2` only after monitoring real usage and error rates.
 
-Retry is capped at two retries with a 30-second maximum delay. A Super VL failure can walk to GLM Flash, Lightning, MiniMax and then Bolt. These are model fallbacks, not a guarantee that a failed task is semantically equivalent on a smaller model; inspect the final result and test tool-call workflows.
+The sample adds exact-model fallback chains for the NVIDIA models but deliberately leaves global retry count and backoff settings unchanged, because those settings also affect every other provider. A Super VL failure can walk to GLM Flash, Lightning, MiniMax and then Bolt under the harness's existing retry policy. These are model fallbacks, not a guarantee that a failed task is semantically equivalent on a smaller model; inspect the final result and test tool-call workflows.
 
 ## Verification checklist
 
