@@ -125,7 +125,7 @@ function markIdle(id: string): void {
 async function until(predicate: () => boolean): Promise<void> {
 	for (let attempt = 0; attempt < 1_000; attempt++) {
 		if (predicate()) return;
-		await Promise.resolve();
+		await new Promise<void>(resolve => setImmediate(resolve));
 	}
 	throw new Error("condition did not become true");
 }
@@ -234,6 +234,33 @@ describe("WorkPool dispatch", () => {
 		followGates.get(secondWorker)?.resolve();
 		await finishPool(session, workpool);
 		expect(cards.map(cardMode)).toContain("completed");
+	});
+
+	it("admits work fairly across pools and reuses the owner's pinned idle session", async () => {
+		const session = makeSession([], 2, false, undefined, 1);
+		const { gates } = gatedFirstTurns();
+		const follow = stubFollowUps();
+		const alpha = pool(session, "alpha");
+		const beta = pool(session, "beta");
+
+		alpha.push(["alpha one", "alpha two"]);
+		beta.push(["beta one"]);
+		await until(() => gates.size === 1);
+		expect(gates.has("alpha-1")).toBe(true);
+
+		// The second alpha request is already queued at the root, but the
+		// round-robin pool cursor admits beta before alpha can take another slot.
+		gates.get("alpha-1")?.resolve();
+		await until(() => gates.has("beta-1"));
+		expect(gates.has("alpha-2")).toBe(false);
+
+		gates.get("beta-1")?.resolve();
+		await until(() => follow.mock.calls.length === 1);
+		expect(follow.mock.calls[0]?.[0].id).toBe("alpha-1");
+		await finishPool(session, alpha);
+		await finishPool(session, beta);
+		expect(alpha.items.map(item => item.status)).toEqual(["completed", "completed"]);
+		expect(beta.items[0]?.status).toBe("completed");
 	});
 
 	it("hands a queued batch to a follow-up turn after the first turn settles", async () => {
