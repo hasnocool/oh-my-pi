@@ -536,6 +536,9 @@ export class WorkPool {
 				let result: SingleResult;
 				try {
 					if (agent.turns === 0) {
+						// The first session spawn re-enters the process-wide executor
+						// placer, which sends new work to the least-loaded worker.
+						// Follow-up turns below stay pinned to this session's home.
 						const execution = await runStructuredSubagent({
 							session: this.session,
 							invocationKind: "eval",
