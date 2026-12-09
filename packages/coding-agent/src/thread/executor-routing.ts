@@ -41,6 +41,13 @@ export function setWorkerMainLink(link: WorkerThreadLink): void {
 	mainLink = link;
 }
 
+/** Submit a new run from this worker to main, which places it on the least-loaded host. */
+export function runSubprocessFromWorker(request: SubagentRunRequest): Promise<SingleResult> {
+	if (isMainThread()) throw new Error("executor service: only a worker can submit a worker-originated run");
+	if (!mainLink) throw new Error("executor service: worker link to main is not installed");
+	return mainLink.call("runSubprocessFromWorker", request);
+}
+
 /** What a failed result for a run lost with its worker reports. */
 interface LostRun {
 	readonly index: number;
