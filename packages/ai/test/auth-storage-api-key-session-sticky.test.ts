@@ -134,6 +134,40 @@ describe("AuthStorage OpenCode Go API-key session stickiness", () => {
 		expect(await authStorage.keys.get("deepseek", "session-1")).toBe(first);
 	});
 
+	test("rotates one NVIDIA session across six independently blocked API keys", async () => {
+		if (!authStorage) throw new Error("test setup failed");
+		const provider = "nvidia";
+		const sessionId = "nvidia-six-account-rotation";
+		const keys = Array.from({ length: 6 }, (_, index) => `nvapi-account-${index + 1}`);
+
+		await authStorage.credentials.set(
+			provider,
+			keys.map(key => ({ type: "api_key" as const, key, source: "login" as const })),
+		);
+
+		let current = await authStorage.keys.get(provider, sessionId);
+		const selected = new Set<string>();
+		for (let index = 0; index < keys.length; index += 1) {
+			if (!current) throw new Error("NVIDIA credential pool returned no API key");
+			expect(keys).toContain(current);
+			expect(selected.has(current)).toBe(false);
+			selected.add(current);
+
+			if (index === keys.length - 1) break;
+			const rotation = await authStorage.limits.markReached(provider, sessionId, {
+				apiKey: current,
+				retryAfterMs: 10 * MINUTE_MS,
+			});
+			expect(rotation.switched).toBe(true);
+			const next = await authStorage.keys.get(provider, sessionId);
+			expect(next).toBeDefined();
+			expect(next).not.toBe(current);
+			current = next;
+		}
+
+		expect(selected).toEqual(new Set(keys));
+	});
+
 	test("re-ranks a session whose pin has sat idle past the provider's warm window", async () => {
 		if (!authStorage) throw new Error("test setup failed");
 		const start = Date.now();
