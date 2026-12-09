@@ -2373,6 +2373,26 @@ export function fetchOpenRouterChatModels(
 				? entry.supported_parameters.filter((value): value is string => typeof value === "string")
 				: [];
 			const thinking = mapOpenRouterThinking(entry, baseModel);
+			const cost = {
+				input: openRouterPerMillion(pricing.prompt),
+				output: openRouterPerMillion(pricing.completion),
+				cacheRead: openRouterPerMillion(pricing.input_cache_read),
+				cacheWrite: openRouterPerMillion(pricing.input_cache_write),
+			};
+			const requiredRatesPresent = pricing.prompt != null && pricing.completion != null;
+			const suppliedRates = [
+				pricing.prompt,
+				pricing.completion,
+				pricing.input_cache_read,
+				pricing.input_cache_write,
+			].filter(value => value !== undefined && value !== null);
+			const ratesReadable = suppliedRates.every(value => Number.isFinite(openRouterPerMillion(value)));
+			const pricingStatus =
+				!requiredRatesPresent || !ratesReadable
+					? "unknown"
+					: Object.values(cost).every(rate => rate === 0)
+						? "free"
+						: undefined;
 			const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
 			const input: ("text" | "image")[] = Array.isArray(architecture?.input_modalities)
 				? toInputCapabilities(architecture.input_modalities)
@@ -2384,12 +2404,8 @@ export function fetchOpenRouterChatModels(
 				reasoning: params.includes("reasoning"),
 				...(thinking !== undefined ? { thinking } : {}),
 				input,
-				cost: {
-					input: openRouterPerMillion(pricing.prompt),
-					output: openRouterPerMillion(pricing.completion),
-					cacheRead: openRouterPerMillion(pricing.input_cache_read),
-					cacheWrite: openRouterPerMillion(pricing.input_cache_write),
-				},
+				cost,
+				...(pricingStatus !== undefined ? { pricingStatus } : {}),
 				contextWindow: toPositiveNumber(entry.context_length, baseModel.contextWindow),
 				maxTokens: toPositiveNumber(openRouterMaxCompletionTokens(entry), baseModel.maxTokens),
 				compat: {
