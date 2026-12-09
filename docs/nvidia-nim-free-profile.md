@@ -2,22 +2,27 @@
 
 This profile tunes the existing `nvidia` provider in oh-my-pi for NVIDIA-hosted NIM Chat Completions endpoints. It does not add another provider or transport: the repository already registers NVIDIA at `https://integrate.api.nvidia.com/v1` through its shared OpenAI-compatible Chat Completions implementation.
 
-## What this profile selects
+## Model routing
 
-| Role | Model | Why |
+| Role | Model | Intended use |
 | --- | --- | --- |
-| Default / slow / plan / vision | `nvidia/nemotron-3.5-super-vl-120b-a12b` | General agentic coding, planning, reasoning, tool calling and image input; 262K context. |
-| Task | `nvidia/nemotron-3.5-lightning-30b-a3b` | Faster 30B-A3B model for delegated tasks; 1M context and function calling. |
-| Smol / commit | `nvidia/nemotron-3.5-bolt-e4b` | Compact text-only model for short, bounded work; tool calling is supported. |
+| Default / vision | `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b` | Main agent, code changes, tool use, planning with images; 262K context. |
+| Slow / plan | `nvidia/z-ai/glm-5.3-flash` | Alternate reasoning/planning route with image input, tool calling and 1M context. |
+| Task | `nvidia/nvidia/nemotron-3.5-lightning-30b-a3b` | Faster delegated work; 1M context and function calling. |
+| Smol / commit | `nvidia/nvidia/nemotron-3.5-bolt-e4b` | Short, bounded text tasks and commit summaries; reasoning intentionally disabled in this profile. |
+| Fallback | `nvidia/minimaxai/minimax-m3.1-flash` | Additional coding/agentic option with image input and function calling. |
 
-The profile deliberately caps the normal context window below the largest advertised context for Super VL and Lightning. Their larger context sizes are retained as opt-in `maxContextWindow` values, so long-context requests can be enabled when needed instead of making every ordinary turn carry a huge context budget.
+All model IDs above are the publisher/model IDs accepted by NVIDIA's Chat Completions endpoint. OMP's selector prefixes the provider ID as well, which is why a model such as Nemotron appears as `nvidia/nvidia/nemotron-...` in `config.yml`.
 
-NVIDIA's own examples use model-specific `chat_template_kwargs.enable_thinking` fields. The model entries use `compat.extraBody` and disable the generic `reasoning_effort` field for these models, rather than assuming every OpenAI-compatible NIM model implements the same reasoning dialect.
+The profile deliberately caps the normal context window below the largest advertised context for Super VL, GLM Flash and Lightning. Their larger context sizes are retained as opt-in `maxContextWindow` values, so long-context requests can be enabled when needed instead of making every ordinary turn carry a huge context budget.
 
-## Important endpoint availability caveats
+NVIDIA's own Nemotron examples use model-specific `chat_template_kwargs.enable_thinking` fields. The model entries use `compat.extraBody` and disable the generic `reasoning_effort` field for these models, rather than assuming every OpenAI-compatible NIM model implements the same reasoning dialect.
 
-- NVIDIA's current catalog labels Kimi K3.1 Pro as having a Free Endpoint, but its model page currently says programmatic API access is unavailable and the endpoint is preview/playground-only. It is intentionally not included in this profile.
-- The catalog currently labels Mistral Large 4 as deprecated in 7 days. Avoid building a stable default around a model with an announced near-term deprecation.
+## Availability caveats
+
+- NVIDIA's current catalog labels Kimi K3.1 Pro as having a Free Endpoint, but its model page currently says programmatic API access is unavailable and the endpoint is preview/playground-only. It is intentionally not included.
+- Mistral Large 4 currently carries a near-term deprecation notice in the catalog. Avoid building a stable default around it.
+- Step 5 Preview is callable and supports function tools, but NVIDIA labels it a preview and marks structured output unsupported. Keep it as an experimental manual model rather than making it a default fallback.
 - A "Free Endpoint" label is not a promise of unlimited throughput or permanent availability. Limits and availability can vary by model and account. This profile starts at one in-flight NVIDIA request; raise it only after measuring your own account's response headers, failures and latency.
 
 NVIDIA describes Developer Program NIM API access as intended for prototyping, research, development and testing. NVIDIA states that production use—including serving real end users or conducting business transactions—requires an NVIDIA AI Enterprise license. Do not treat this free profile as the production inference entitlement for a monetized application.
@@ -27,8 +32,8 @@ NVIDIA describes Developer Program NIM API access as intended for prototyping, r
 1. Get an NVIDIA API key from the NVIDIA API Catalog and authenticate using `omp login nvidia`, or export `NVIDIA_API_KEY` in the environment where `omp` runs.
 2. Merge `examples/nvidia-nim-free/models.yml` into `~/.omp/agent/models.yml`.
 3. Merge `examples/nvidia-nim-free/config.yml` into `~/.omp/agent/config.yml`. Do not overwrite existing settings; retain your other model roles, retry rules, tools and preferences.
-4. Run `omp models` and confirm the three `nvidia/...` model IDs are available.
-5. Run the smoke test below before starting an agent session.
+4. Run `omp models` and confirm the five `nvidia/...` model entries are available.
+5. Run the smoke test before starting an agent session.
 
 Example commands:
 
@@ -36,24 +41,24 @@ Example commands:
 omp login nvidia
 omp models
 NVIDIA_MODEL=nvidia/nemotron-3.5-super-vl-120b-a12b bash examples/nvidia-nim-free/smoke-test.sh
+NVIDIA_MODEL=z-ai/glm-5.3-flash bash examples/nvidia-nim-free/smoke-test.sh
 ```
 
 The sample uses the provider's native `nvidia` ID, so do not add a second custom provider with the same endpoint. Keep the key in OMP's credential store or an environment variable, never in `models.yml` or a committed file.
 
-## Why the concurrency and retry defaults are conservative
+## Conservative concurrency and retry policy
 
 The profile sets `providers.maxInFlightRequests.nvidia: 1` so simultaneous main-agent and subagent calls do not immediately compete against the same shared endpoint allowance. The setting is shared across local OMP processes using the same config root. Increase it to `2` only after monitoring real usage and error rates.
 
-Retry is capped at two retries with a 30-second maximum delay. A Super VL rate-limit or other request failure can walk to Lightning and then Bolt. These are model fallbacks, not a guarantee that a failed task is semantically equivalent on a smaller model; inspect the final result and test tool-call workflows.
+Retry is capped at two retries with a 30-second maximum delay. A Super VL failure can walk to GLM Flash, Lightning, MiniMax and then Bolt. These are model fallbacks, not a guarantee that a failed task is semantically equivalent on a smaller model; inspect the final result and test tool-call workflows.
 
 ## Verification checklist
 
 - [ ] `omp login nvidia` succeeds, or `NVIDIA_API_KEY` is available to the OMP process.
-- [ ] `omp models` shows the three explicit model entries.
-- [ ] The smoke test returns assistant text for Super VL.
-- [ ] Repeat the smoke test with `NVIDIA_MODEL=nvidia/nemotron-3.5-lightning-30b-a3b`.
-- [ ] Repeat the smoke test with `NVIDIA_MODEL=nvidia/nemotron-3.5-bolt-e4b`.
-- [ ] Run a real OMP tool-cycle test (one read-only tool and one file-edit task) on each model before assigning it to production workflows.
+- [ ] `omp models` shows all five explicit model entries.
+- [ ] The smoke test returns assistant text for Super VL and GLM Flash.
+- [ ] Repeat the smoke test with Lightning, MiniMax M3.1 Flash and Bolt E4B.
+- [ ] Run a real OMP tool-cycle test (one read-only tool and one file-edit task) on every model before assigning it to unattended workflows.
 - [ ] Confirm retries do not duplicate visible text or tool execution when an endpoint is interrupted mid-stream.
 
 The smoke test validates only authentication and a basic completion. It does not prove tool-call, reasoning, multimodal, rate-limit, or production behavior.
@@ -64,5 +69,7 @@ The smoke test validates only authentication and a basic completion. It does not
 - [Nemotron 3.5 Super VL model page](https://build.nvidia.com/nvidia/nemotron-3.5-super-vl-120b-a12b)
 - [Nemotron 3.5 Lightning model page](https://build.nvidia.com/nvidia/nemotron-3.5-lightning-30b-a3b)
 - [Nemotron 3.5 Bolt API reference](https://build.nvidia.com/nvidia/nemotron-3.5-bolt-e4b/apireference)
+- [GLM 5.3 Flash model page](https://build.nvidia.com/z-ai/glm-5-3-flash/build)
+- [MiniMax M3.1 Flash model page](https://build.nvidia.com/minimaxai/minimax-m3.1-flash/build)
 - [NVIDIA NIM General FAQ and licensing guidance](https://docs.api.nvidia.com/nim/docs/product)
 - [oh-my-pi model/provider configuration](./models.md)
