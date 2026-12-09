@@ -307,8 +307,8 @@ export interface AgentStorageApi {
 	recordModelOutcome(modelKey: string, sample: ModelOutcomeSample): void;
 	/** Record a completed tool call against the model that issued it. */
 	recordModelToolOutcome(modelKey: string, succeeded: boolean): void;
-	/** Reliability aggregates keyed by "provider/modelId". */
-	getModelHealth(): Map<string, ModelHealthStats>;
+	/** Reliability aggregates keyed by "provider/modelId"; awaitable across worker RPC boundaries. */
+	getModelHealth(): Promise<Map<string, ModelHealthStats>>;
 	/** Persist the selector's rate-limit cooldown across process restarts. */
 	setModelCooldown(modelKey: string, untilMs: number): void;
 	/** Read a future cooldown, or undefined after it expires. */
@@ -1081,7 +1081,7 @@ FROM model_usage_legacy
 	 * Returns model reliability aggregates. Pending batched observations are synchronously
 	 * drained first, mirroring getModelPerf(), so adaptive selection sees this process's latest data.
 	 */
-	getModelHealth(): Map<string, ModelHealthStats> {
+	async getModelHealth(): Promise<Map<string, ModelHealthStats>> {
 		void this.#healthDrain.flush();
 		const health = new Map<string, ModelHealthStats>();
 		try {
