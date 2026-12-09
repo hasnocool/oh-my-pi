@@ -278,7 +278,7 @@ export class RemoteAgentStorage
 		getModelPerf: "callSync",
 		getModelHealth: "call",
 		setModelCooldown: "notify",
-		getModelCooldown: "callSync",
+		getModelCooldown: "call",
 		clearModelCooldown: "notify",
 		claimNotice: "callSync",
 	})
