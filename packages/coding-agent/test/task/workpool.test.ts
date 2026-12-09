@@ -335,7 +335,7 @@ describe("WorkPool dispatch", () => {
 		// Cancelling the aggregate job propagates to the batch, but the mock
 		// worker deliberately ignores abort until its in-flight turn unwinds.
 		expect(manager.cancel(active.name, { ownerId: "Main" })).toBe(true);
-		expect(manager.getJob("cancel-active-cancel-active-1-b1")?.status).toBe("cancelled");
+		expect(manager.getJob("cancel-active-1-b1")?.status).toBe("cancelled");
 		expect(manager.availableSlots).toBe(0);
 		expect(waiting.agents).toHaveLength(0);
 
