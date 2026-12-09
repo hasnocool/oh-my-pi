@@ -420,18 +420,19 @@ export class WorkPool {
 		try {
 			const message = this.#batchMessage(batch);
 			if (agent.turns > 0) this.#card("batch", agent.id, message);
-			this.#startTurn(agent, batch, message);
+			this.#startTurn(agent, batch, message, reservationId);
 		} catch (error) {
 			if (isBackgroundJobLimitError(error)) {
-				this.#deferBatchForCapacity(agent, batch);
+				this.#deferBatchForCapacity(agent, batch, reservationId);
 				return;
 			}
-			this.#failBatchStart(agent, batch, error);
+			this.#failBatchStart(agent, batch, error, reservationId);
 		}
 	}
 
 	/** Return an unstarted batch to the shared queue when another pool wins the last slot. */
-	#deferBatchForCapacity(agent: WorkPoolAgent, batch: WorkPoolBatch): void {
+	#deferBatchForCapacity(agent: WorkPoolAgent, batch: WorkPoolBatch, reservationId: string): void {
+		this.session.asyncJobManager?.releaseWorkSlotReservation(reservationId);
 		const batchIndex = this.batches.indexOf(batch);
 		if (batchIndex !== -1) this.batches.splice(batchIndex, 1);
 		batch.status = "cancelled";
@@ -455,7 +456,8 @@ export class WorkPool {
 	}
 
 	/** Settle a batch whose synchronous setup failed before a job could run. */
-	#failBatchStart(agent: WorkPoolAgent, batch: WorkPoolBatch, error: unknown): void {
+	#failBatchStart(agent: WorkPoolAgent, batch: WorkPoolBatch, error: unknown, reservationId: string): void {
+		this.session.asyncJobManager?.releaseWorkSlotReservation(reservationId);
 		const message = error instanceof Error ? error.message : String(error);
 		batch.status = "failed";
 		batch.output = message;
@@ -496,7 +498,7 @@ export class WorkPool {
 		});
 	}
 
-	#startTurn(agent: WorkPoolAgent, batch: WorkPoolBatch, message: string): void {
+	#startTurn(agent: WorkPoolAgent, batch: WorkPoolBatch, message: string, reservationId: string): void {
 		const manager = this.session.asyncJobManager;
 		if (!manager) throw new ToolError("workpool() needs the session's async job manager; unavailable here");
 		const workPoolYieldItems: WorkPoolYieldItem[] = batch.items.map((item, index) => ({
@@ -567,7 +569,7 @@ export class WorkPool {
 				}
 				return this.#settleTurn(agent, batch, result);
 			},
-			{ id: batch.id, agentId: agent.id, ownerId: this.ownerId },
+			{ id: batch.id, agentId: agent.id, ownerId: this.ownerId, workSlotReservationId: reservationId },
 		);
 		batch.jobId = jobId;
 		agent.jobId = jobId;
@@ -730,8 +732,10 @@ export class WorkPool {
 	/** Stop accepting work and cancel items not yet assigned to a turn. */
 	close(): { dropped: string[] } {
 		this.closed = true;
-		this.#unsubscribeJobSettled?.();
-		this.#unsubscribeJobSettled = undefined;
+		const manager = this.session.asyncJobManager;
+		for (const requestId of this.#dispatchRequests.keys()) manager?.cancelWorkSlotRequest(requestId);
+		this.#dispatchRequests.clear();
+		this.#reservedAgents.clear();
 		const dropped: string[] = [];
 		for (const item of this.items) {
 			if (item.status !== "queued") continue;
