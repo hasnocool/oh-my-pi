@@ -374,6 +374,7 @@ export class WorkPool {
 			for (const item of request.items) this.#failItem(item, error);
 		} finally {
 			this.#dispatchRequests.delete(requestId);
+			if (request.agent) this.#reservedAgents.delete(request.agent.id);
 			if (reservedAgent) this.#reservedAgents.delete(reservedAgent.id);
 			this.#scheduleDispatch();
 		}
