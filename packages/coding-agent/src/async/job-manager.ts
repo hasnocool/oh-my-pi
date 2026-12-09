@@ -858,7 +858,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			// inline here would deadlock its callSync(requestWorkSlot) caller.
 			setImmediate(() => {
 				if (!this.#workSlotReservations.has(reservationId)) return;
-				Promise.resolve(request.onGranted(reservationId)).catch(error => {
+				Promise.resolve().then(() => request.onGranted(reservationId)).catch(error => {
 					logger.warn("Work slot grant callback failed", {
 						pool: poolId,
 						request: request.id,
@@ -892,7 +892,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	#pruneWorkSlotPool(poolId: string): void {
 		const pool = this.#workSlotPools.get(poolId);
-		if (pool && pool.active === 0 && pool.pending.length === 0) this.#workSlotPools.delete(poolId);
+		if (!pool || pool.active !== 0 || pool.pending.length !== 0) return;
+		this.#workSlotPools.delete(poolId);
+		const index = this.#workSlotPoolOrder.indexOf(poolId);
+		if (index !== -1) {
+			this.#workSlotPoolOrder.splice(index, 1);
+			if (index < this.#workSlotCursor) this.#workSlotCursor--;
+			if (this.#workSlotCursor >= this.#workSlotPoolOrder.length) this.#workSlotCursor = 0;
+		}
 	}
 
 	register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string {
@@ -1044,6 +1051,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			this.#notifyJobsChanged(id);
 			} finally {
 				this.#releaseWorkSlotJob(id);
+				this.#scheduleWorkSlotDispatch();
 			}
 		})();
 
