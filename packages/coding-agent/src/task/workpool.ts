@@ -135,7 +135,8 @@ export class WorkPool {
 	#lastCardTs = 0;
 	#dispatchChain: Promise<void> = Promise.resolve();
 	#poolJobStarted = false;
-	#unsubscribeJobSettled: (() => void) | undefined;
+	readonly #dispatchRequests = new Map<string, { items: WorkPoolItem[]; agent?: WorkPoolAgent; reservationId?: string }>();
+	readonly #reservedAgents = new Set<string>();
 	readonly #drainWaiters: PromiseWithResolvers<void>[] = [];
 	/** Pending items belong to the pool, not to the agent that happened to be busy when they arrived. */
 	readonly #pendingQueue: WorkPoolItem[] = [];
@@ -158,12 +159,6 @@ export class WorkPool {
 		if (manager.getJob(this.name)) {
 			throw new ToolError(`workpool job id "${this.name}" already exists`);
 		}
-		// All worker-local pools observe the root manager's capacity. A slot
-		// released by any thread wakes every pool that still has queued items.
-		this.#unsubscribeJobSettled = manager.onJobSettled(() => {
-			if (this.closed || !this.items.some(item => item.status === "queued")) return;
-			this.#scheduleDispatch();
-		});
 	}
 
 	/** Current worker ceiling from the live `task.maxConcurrency` setting. */
@@ -222,8 +217,6 @@ export class WorkPool {
 					return this.#renderAggregateResult();
 				} finally {
 					signal.removeEventListener("abort", onAbort);
-					this.#unsubscribeJobSettled?.();
-					this.#unsubscribeJobSettled = undefined;
 				}
 			},
 			{ id: this.name, ownerId: this.ownerId, queued: true },
@@ -291,7 +284,7 @@ export class WorkPool {
 		let selected: WorkPoolAgent | undefined;
 		let selectedLoad = Infinity;
 		for (const agent of this.agents) {
-			if (agent.state !== "idle") continue;
+			if (agent.state !== "idle" || this.#reservedAgents.has(agent.id)) continue;
 			const load = this.#contextLoad(agent);
 			if (load >= selectedLoad) continue;
 			selected = agent;
@@ -300,40 +293,78 @@ export class WorkPool {
 		return selected;
 	}
 
-	/** Drain shared work while both this pool and the root manager have capacity. */
+	/**
+	 * Enqueue owner-affine dispatch requests at the root. The root arbitrates
+	 * capacity across every pool; this loop only decides which pinned local
+	 * session (an idle agent or a fresh spawn) should receive the next grant.
+	 */
 	async #dispatchPending(): Promise<void> {
 		const manager = this.session.asyncJobManager;
-		if (!manager) return;
+		if (!manager || this.closed) return;
 		while (!this.closed) {
-			// AsyncJobManager is the process-wide capacity arbiter across pools
-			// and threads; do not reserve an agent for work it cannot start.
-			if (manager.availableSlots <= 0) return;
+			const spawnRequests = [...this.#dispatchRequests.values()].filter(request => !request.agent).length;
 			if (this.freshAgents) {
-				if (this.agents.length >= this.limit()) return;
+				if (this.agents.length + spawnRequests >= this.limit()) return;
 				const item = this.#freshQueue.shift();
 				if (!item) return;
-				try {
-					await this.#spawn(item);
-				} catch (error) {
-					this.#failItem(item, error);
-				}
+				this.#requestDispatch([item]);
 				continue;
 			}
-
 			if (this.#pendingQueue.length === 0) return;
 			const idle = this.#leastLoadedIdle();
 			if (idle) {
-				this.#drain(idle);
+				const items = this.#takePendingBatch();
+				if (items.length === 0) return;
+				this.#requestDispatch(items, idle);
 				continue;
 			}
-			if (this.agents.length >= this.limit()) return;
+			if (this.agents.length + spawnRequests >= this.limit()) return;
 			const item = this.#pendingQueue.shift();
 			if (!item) return;
-			try {
-				await this.#spawn(item);
-			} catch (error) {
-				this.#failItem(item, error);
+			this.#requestDispatch([item]);
+		}
+	}
+
+	#requestDispatch(items: WorkPoolItem[], agent?: WorkPoolAgent): void {
+		const manager = this.session.asyncJobManager;
+		if (!manager || this.closed || items.length === 0) return;
+		try {
+			let requestId = "";
+			requestId = manager.requestWorkSlot(
+				this.name,
+				this.ownerId,
+				this.limit(),
+				reservationId => this.#onWorkSlotGranted(requestId, reservationId),
+			);
+			this.#dispatchRequests.set(requestId, { items, ...(agent ? { agent } : {}) });
+			if (agent) this.#reservedAgents.add(agent.id);
+		} catch (error) {
+			for (const item of items) this.#failItem(item, error);
+		}
+	}
+
+	async #onWorkSlotGranted(requestId: string, reservationId: string): Promise<void> {
+		const manager = this.session.asyncJobManager;
+		const request = this.#dispatchRequests.get(requestId);
+		if (!manager || !request) {
+			manager?.releaseWorkSlotReservation(reservationId);
+			return;
+		}
+		request.reservationId = reservationId;
+		try {
+			if (this.closed || request.items.some(item => item.status !== "queued")) {
+				manager.releaseWorkSlotReservation(reservationId);
+				return;
 			}
+			if (request.agent) this.#drain(request.agent, request.items, reservationId);
+			else await this.#spawn(request.items, reservationId);
+		} catch (error) {
+			manager.releaseWorkSlotReservation(reservationId);
+			for (const item of request.items) this.#failItem(item, error);
+		} finally {
+			this.#dispatchRequests.delete(requestId);
+			if (request.agent) this.#reservedAgents.delete(request.agent.id);
+			this.#scheduleDispatch();
 		}
 	}
 
