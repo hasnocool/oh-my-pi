@@ -12,7 +12,11 @@ modelRoles:
   commit: nvidia/nvidia/nemotron-3.5-bolt-e4b
 
 providers:
+  # Up to six NVIDIA requests total, with only one active request per stored key.
+  # This allows six separately enrolled accounts to serve work in parallel.
   maxInFlightRequests:
+    nvidia: 6
+  maxInFlightRequestsPerCredential:
     nvidia: 1
 
 task:
