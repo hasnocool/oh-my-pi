@@ -36,6 +36,36 @@ describe("AgentStorage model health telemetry", () => {
 		expect(health?.lastSuccessAtMs).toBeGreaterThan(0);
 	});
 
+	it("stores deterministic validation outcomes separately from request and tool health", async () => {
+		vi.useFakeTimers();
+		const storage = await AgentStorage.open(dbPath());
+		storage.recordModelOutcome("nvidia/nemotron-validator", { success: true });
+		storage.recordModelToolOutcome("nvidia/nemotron-validator", true);
+		storage.recordModelValidationOutcome("nvidia/nemotron-validator", { kind: "test", passed: true });
+		storage.recordModelValidationOutcome("nvidia/nemotron-validator", { kind: "test", passed: false });
+		storage.recordModelValidationOutcome("nvidia/nemotron-validator", { kind: "typecheck", passed: true });
+		vi.advanceTimersByTime(MODEL_HEALTH_FLUSH_DELAY_MS);
+
+		const health = (await storage.getModelHealth()).get("nvidia/nemotron-validator");
+		const validation = (await storage.getModelValidationStats()).get("nvidia/nemotron-validator");
+		expect(health).toMatchObject({ requests: 1, successes: 1, toolCalls: 1, successfulToolCalls: 1 });
+		expect(validation).toMatchObject({ runs: 3, passes: 2, failures: 1, passRate: 2 / 3 });
+		expect(validation?.byKind.test).toMatchObject({ runs: 2, passes: 1, failures: 1 });
+		expect(validation?.byKind.typecheck).toMatchObject({ runs: 1, passes: 1, failures: 0 });
+		expect(validation?.byKind.build).toMatchObject({ runs: 0, passes: 0, failures: 0 });
+	});
+
+	it("persists model validation aggregates when the existing agent database is reopened", async () => {
+		vi.useFakeTimers();
+		let storage = await AgentStorage.open(dbPath());
+		storage.recordModelValidationOutcome("deepseek/deepseek-v4-pro", { kind: "test", passed: true });
+		vi.advanceTimersByTime(MODEL_HEALTH_FLUSH_DELAY_MS);
+		expect((await storage.getModelValidationStats()).get("deepseek/deepseek-v4-pro")?.passRate).toBe(1);
+		vi.useRealTimers();
+		AgentStorage.close();
+		storage = await AgentStorage.open(dbPath());
+		expect((await storage.getModelValidationStats()).get("deepseek/deepseek-v4-pro")).toMatchObject({ runs: 1, passes: 1, failures: 0 });
+	});
 	it("decays old reliability samples once a model exceeds the bounded history window", async () => {
 		vi.useFakeTimers();
 		const storage = await AgentStorage.open(dbPath());
