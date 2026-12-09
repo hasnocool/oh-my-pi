@@ -862,14 +862,25 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			// inline here would deadlock its callSync(requestWorkSlot) caller.
 			setImmediate(() => {
 				if (!this.#workSlotReservations.has(reservationId)) return;
-				Promise.resolve().then(() => request.onGranted(reservationId)).catch(error => {
-					logger.warn("Work slot grant callback failed", {
-						pool: poolId,
-						request: request.id,
-						error: error instanceof Error ? error.message : String(error),
-					});
-					this.releaseWorkSlotReservation(reservationId);
-				});
+				Promise.resolve()
+					.then(() => request.onGranted(reservationId))
+					.then(
+						() => {
+							// A callback must either consume the reservation into a job
+							// or explicitly release it before returning.
+							if (this.#workSlotReservations.has(reservationId)) {
+								this.releaseWorkSlotReservation(reservationId);
+							}
+						},
+						error => {
+							logger.warn("Work slot grant callback failed", {
+								pool: poolId,
+								request: request.id,
+								error: error instanceof Error ? error.message : String(error),
+							});
+							this.releaseWorkSlotReservation(reservationId);
+						},
+					);
 			});
 		}
 	}
