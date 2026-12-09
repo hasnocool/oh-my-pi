@@ -15,6 +15,11 @@ providers:
   maxInFlightRequests:
     nvidia: 1
 
+task:
+  # Up to four worker threads; new subagents fill each worker before sharing capacity.
+  workerThreads: 4
+  maxConcurrency: 32
+
 retry:
   # Rank NVIDIA fallback candidates using observed reliability and speed after enough samples.
   performanceAwareFallback: true
