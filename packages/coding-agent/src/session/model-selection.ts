@@ -53,12 +53,17 @@ export function rankModelCandidates<T extends ModelSelectionCandidate>(
 	health: ReadonlyMap<string, ModelHealthStats>,
 	minimumRequests = DEFAULT_MINIMUM_REQUESTS,
 	validationStats?: ReadonlyMap<string, ModelValidationStats>,
+	freeFirst = false,
 ): T[] {
 	if (candidates.length < 2) return [...candidates];
 
 	const keys = candidates.map(candidate => `${candidate.provider}/${candidate.id}`);
 	const wellSampled = keys.filter(key => (health.get(key)?.requests ?? 0) >= minimumRequests);
-	if (wellSampled.length < 2) return [...candidates];
+	const validationMeasured = keys.some(key => (validationStats?.get(key)?.runs ?? 0) >= 3);
+	// Performance-only NVIDIA ranking retains its conservative sample threshold.
+	// Free-first mode can still rank catalog price tiers immediately, and any
+	// mode can use deterministic task-quality evidence once it has samples.
+	if (wellSampled.length < 2 && !validationMeasured && !freeFirst) return [...candidates];
 
 	const speedScores = normalizedScores(
 		keys.map(key => {
@@ -126,9 +131,10 @@ export function rankModelCandidates<T extends ModelSelectionCandidate>(
 				const qualityDelta = b.qualityScore - a.qualityScore;
 				if (Math.abs(qualityDelta) >= 0.025) return qualityDelta;
 			}
-			// Without decisive validation evidence, choose the cheaper tier and
-			// preserve configured order/operational ranking within that tier.
-			if (a.priceTier !== b.priceTier) return a.priceTier - b.priceTier;
+			// Free-first is an explicit routing policy, separate from the older
+			// performance-only NVIDIA ranker. Preserve the configured order for
+			// same-tier candidates until their operational samples are sufficient.
+			if (freeFirst && a.priceTier !== b.priceTier) return a.priceTier - b.priceTier;
 			return b.score - a.score || a.index - b.index;
 		})
 		.map(entry => entry.candidate);
