@@ -2654,10 +2654,11 @@ export class TurnRecovery {
 							model =>
 								model.pricingStatus === "free" &&
 								model.kind === undefined &&
-								model.supportsTools !== false &&
+								(model.supportsTools === true || model.supportsTools === undefined) &&
 								model.input.includes("text") &&
+								(sourceModel === undefined || sourceModel.input.every(modality => model.input.includes(modality))) &&
 								(model.contextWindow === null || model.contextWindow >= 4_096) &&
-								!(model.provider === sourceModel?.provider && model.id === sourceModel.id),
+								!(sourceModel !== undefined && model.provider === sourceModel.provider && model.id === sourceModel.id),
 						)
 						.slice(0, 32);
 					for (const model of freeModels) {
