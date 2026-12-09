@@ -1192,16 +1192,32 @@ function modelValidationKindsForTool(toolName: string, args: unknown): ModelVali
 	for (const raw of segments) {
 		const command = raw.trim().replace(/^(?:env\s+)?(?:[A-Z_][A-Z0-9_]*=[^\s]+\s+)*/u, "");
 		if (!command) continue;
-		if (/^(?:(?:[^\s/]+\/)+)?(?:bun|npm|pnpm|yarn)\s+(?:(?:run|exec)\s+)?(?:test|vitest|jest)\b|^(?:cargo|go|pytest)\s+test\b|^python\s+-m\s+(?:pytest|unittest)\b|^(?:dotnet\s+test|mvn\s+test|gradle\s+test)\b/u.test(command)) {
+		const packageScript = command.match(/^(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?(?:-w\s+)?(test|vitest|jest|typecheck|check-types|lint|build)\b/u)?.[1];
+		if (
+			packageScript === "test" ||
+			packageScript === "vitest" ||
+			packageScript === "jest" ||
+			/^(?:cargo|go|pytest)\s+test\b|^python\s+-m\s+(?:pytest|unittest)\b|^(?:dotnet\s+test|mvn\s+test|gradle\s+test)\b/u.test(command)
+		) {
 			kinds.add("test");
 		}
-		if (/^(?:(?:[^\s/]+\/)+)?(?:tsc\s+.*--noEmit|(?:npx|bunx|pnpm\s+exec|yarn\s+dlx)\s+tsc\s+.*--noEmit|(?:mypy|pyright)\b|cargo\s+check\b|go\s+vet\b)/u.test(command)) {
+		if (
+			packageScript === "typecheck" ||
+			packageScript === "check-types" ||
+			/^(?:(?:[^\s/]+\/)+)?(?:tsc\s+.*--noEmit|(?:npx|bunx|pnpm\s+exec|yarn\s+dlx)\s+tsc\s+.*--noEmit|(?:mypy|pyright)\b|cargo\s+check\b|go\s+vet\b)/u.test(command)
+		) {
 			kinds.add("typecheck");
 		}
-		if (/^(?:(?:[^\s/]+\/)+)?(?:eslint\b|biome\s+(?:check|lint)\b|prettier\s+.*--check\b|ruff\s+(?:check|format\s+--check)\b|cargo\s+clippy\b)/u.test(command)) {
+		if (
+			packageScript === "lint" ||
+			/^(?:(?:[^\s/]+\/)+)?(?:eslint\b|biome\s+(?:check|lint)\b|prettier\s+.*--check\b|ruff\s+(?:check|format\s+--check)\b|cargo\s+clippy\b)/u.test(command)
+		) {
 			kinds.add("lint");
 		}
-		if (/^(?:(?:[^\s/]+\/)+)?(?:bun|npm|pnpm|yarn)\s+(?:(?:run)\s+)?build\b|^(?:cargo\s+build|go\s+build|dotnet\s+build|make\s+build)\b/u.test(command)) {
+		if (
+			packageScript === "build" ||
+			/^(?:(?:[^\s/]+\/)+)?(?:cargo\s+build|go\s+build|dotnet\s+build|make\s+build)\b/u.test(command)
+		) {
 			kinds.add("build");
 		}
 	}
