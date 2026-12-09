@@ -98,6 +98,26 @@ describe("performance-aware model candidate ranking", () => {
 		const ranked = rankModelCandidates(qualityCandidates, performance, health);
 		expect(ranked.map(candidate => candidate.id)).toEqual(["slow-unreliable", "fast-reliable"]);
 	});
+	it("allows a paid model to outrank a free model after repeated free validation failures", () => {
+		const qualityCandidates = [
+			{ ...candidates[0]!, pricingStatus: "free" as const },
+			{ ...candidates[1]!, pricingStatus: "fixed" as const },
+		];
+		const failedFreeValidation = new Map<string, ModelValidationStats>([
+			["nvidia/slow-unreliable", {
+				runs: 5, passes: 0, failures: 5, passRate: 0,
+				byKind: {
+					test: { runs: 5, passes: 0, failures: 5, lastRunAtMs: 10 },
+					typecheck: { runs: 0, passes: 0, failures: 0, lastRunAtMs: null },
+					lint: { runs: 0, passes: 0, failures: 0, lastRunAtMs: null },
+					build: { runs: 0, passes: 0, failures: 0, lastRunAtMs: null },
+				},
+			}],
+		]);
+		const ranked = rankModelCandidates(qualityCandidates, performance, health, 5, failedFreeValidation);
+		expect(ranked.map(candidate => candidate.id)).toEqual(["fast-reliable", "slow-unreliable"]);
+	});
+
 	it("does not mutate the configured candidate array", () => {
 		const original = candidates.map(candidate => candidate.id);
 		rankModelCandidates(candidates, performance, health);
