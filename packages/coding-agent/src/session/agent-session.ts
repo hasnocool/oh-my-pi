@@ -5967,7 +5967,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					success: !requestFailed,
 					rateLimited:
 						requestFailed &&
-						(/\\b429\\b|rate.?limit|too many requests|quota exceeded|resource exhausted/i.test(failureText)),
+						(/\b429\b|rate.?limit|too many requests|quota exceeded|resource exhausted/i.test(failureText)),
 					contextOverflow:
 						requestFailed &&
 						(/context.{0,24}(?:overflow|length|window|limit)|(?:maximum|max).{0,24}tokens|too many tokens/i.test(
