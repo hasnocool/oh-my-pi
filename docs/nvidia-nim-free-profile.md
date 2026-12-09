@@ -52,6 +52,15 @@ The profile sets `providers.maxInFlightRequests.nvidia: 1` so simultaneous main-
 
 The sample adds exact-model fallback chains for the NVIDIA models but deliberately leaves global retry count and backoff settings unchanged, because those settings also affect every other provider. A Super VL failure can walk to GLM Flash, Lightning, MiniMax and then Bolt under the harness's existing retry policy. These are model fallbacks, not a guarantee that a failed task is semantically equivalent on a smaller model; inspect the final result and test tool-call workflows.
 
+### Subagent worker threads
+
+The profile sets `task.workerThreads: 4` and `task.maxConcurrency: 32`. These are different limits: `workerThreads` is the maximum number of worker threads that host subagents; `maxConcurrency` caps concurrent subagent runs. For `N` configured worker threads and `K` concurrent top-level subagents, OMP opens up to `min(N, K)` workers. New work fills available worker slots first; once all configured workers are active, the next run is placed on the least-loaded worker. Production placement keeps subagent runs off the main/UI thread so the TUI can stay responsive.
+
+The scheduler does not start idle workers just to fill a configured quota. It creates workers on demand, prewarms them when the parent is about to dispatch several subagents, and reuses an idle worker for up to 60 seconds after its last active run or resident session. A worker with no active run is warm capacity for the next task, not an unassigned task; when the idle window expires it is terminated. Set `task.workerThreads: 0` to disable worker threads and run subagents on the main thread.
+
+This is local execution concurrency, not NVIDIA API concurrency. The NVIDIA profile still sets `providers.maxInFlightRequests.nvidia: 1`, so only one NVIDIA request at a time can pass the provider limiter across the process. Four worker threads can run separate local subagent orchestration, file work, and other non-NVIDIA activity, but NVIDIA model calls queue behind that limit. Increase the provider limit separately only after measuring your account's real endpoint capacity, rate limits, and latency; raising worker count alone does not increase the NVIDIA request allowance.
+
+
 The NVIDIA profile opts into `retry.performanceAwareFallback: true`. This extends the existing `AgentStorage` SQLite database rather than creating a second store. Request success/failure, recognized rate-limit and context-overflow categories, and completed tool-call outcomes are recorded without prompts, response bodies, or provider error text. The existing TPS/TTFT measurements remain the source for speed signals.
 
 Configured fallback order remains the prior: ranking is activated only for an all-NVIDIA chain after at least two candidates have five recorded requests. Reliability and tool success carry more weight than throughput; low-confidence candidates stay close to their authored chain position. This is a ranking aid, not a quota oracle or guarantee of model quality.
