@@ -738,10 +738,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	get availableSlots(): number {
 		if (this.#disposed) return 0;
-		let available = this.#maxRunningJobs - this.#workSlotReservations.size;
+		// Work-slot jobs are tracked independently of their visible rows, so
+		// evicting a cancelled row cannot free a slot while its run still unwinds.
+		let available = this.#maxRunningJobs - this.#workSlotReservations.size - this.#workSlotJobs.size;
 		for (const job of this.#jobs.values()) {
-			// Cancellation is cooperative: keep the slot until the run promise
-			// settles, not merely until its status changes to "cancelled".
+			if (this.#workSlotJobs.has(job.id)) continue;
+			// Cancellation is cooperative: keep ordinary job slots until their
+			// run promises settle, not merely until status changes to "cancelled".
 			const occupying =
 				job.status === "running" || (job.status === "cancelled" && job.endTime === undefined);
 			if (occupying && !job.queued) available--;
