@@ -110,6 +110,11 @@ const DELIVERY_OUTPUT_LIMIT = 6_000;
 /** Keep batches bounded so a fast agent cannot monopolize the shared queue. */
 const WORKPOOL_MAX_BATCH_ITEMS = 8;
 
+/** The root AsyncJobManager uses this refusal when another thread wins the final run slot. */
+function isBackgroundJobLimitError(error: unknown): boolean {
+	return error instanceof Error && error.message.startsWith("Background job limit reached (");
+}
+
 /** Dispatches queued items across keep-alive subagents under one aggregate job. */
 export class WorkPool {
 	readonly name: string;
@@ -130,6 +135,7 @@ export class WorkPool {
 	#lastCardTs = 0;
 	#dispatchChain: Promise<void> = Promise.resolve();
 	#poolJobStarted = false;
+	#unsubscribeJobSettled: (() => void) | undefined;
 	readonly #drainWaiters: PromiseWithResolvers<void>[] = [];
 	/** Pending items belong to the pool, not to the agent that happened to be busy when they arrived. */
 	readonly #pendingQueue: WorkPoolItem[] = [];
@@ -145,12 +151,19 @@ export class WorkPool {
 		this.context = options.context;
 		this.customTools = options.customTools ?? [];
 		this.freshAgents = options.freshAgents ?? cfgEvalWorkpoolFreshAgents.get(session.settings);
-		if (!session.asyncJobManager) {
+		const manager = session.asyncJobManager;
+		if (!manager) {
 			throw new ToolError("workpool() needs the session's async job manager; unavailable here");
 		}
-		if (session.asyncJobManager.getJob(this.name)) {
+		if (manager.getJob(this.name)) {
 			throw new ToolError(`workpool job id "${this.name}" already exists`);
 		}
+		// All worker-local pools observe the root manager's capacity. A slot
+		// released by any thread wakes every pool that still has queued items.
+		this.#unsubscribeJobSettled = manager.onJobSettled(() => {
+			if (this.closed || !this.items.some(item => item.status === "queued")) return;
+			this.#scheduleDispatch();
+		});
 	}
 
 	/** Current worker ceiling from the live `task.maxConcurrency` setting. */
@@ -209,6 +222,8 @@ export class WorkPool {
 					return this.#renderAggregateResult();
 				} finally {
 					signal.removeEventListener("abort", onAbort);
+					this.#unsubscribeJobSettled?.();
+					this.#unsubscribeJobSettled = undefined;
 				}
 			},
 			{ id: this.name, ownerId: this.ownerId, queued: true },
@@ -285,9 +300,14 @@ export class WorkPool {
 		return selected;
 	}
 
-	/** Drain as much shared work as there are immediately available agent slots. */
+	/** Drain shared work while both this pool and the root manager have capacity. */
 	async #dispatchPending(): Promise<void> {
+		const manager = this.session.asyncJobManager;
+		if (!manager) return;
 		while (!this.closed) {
+			// AsyncJobManager is the process-wide capacity arbiter across pools
+			// and threads; do not reserve an agent for work it cannot start.
+			if (manager.availableSlots <= 0) return;
 			if (this.freshAgents) {
 				if (this.agents.length >= this.limit()) return;
 				const item = this.#freshQueue.shift();
@@ -367,9 +387,60 @@ export class WorkPool {
 		agent.state = "running";
 		agent.jobId = batch.jobId;
 		this.batches.push(batch);
-		const message = this.#batchMessage(batch);
-		if (agent.turns > 0) this.#card("batch", agent.id, message);
-		this.#startTurn(agent, batch, message);
+		try {
+			const message = this.#batchMessage(batch);
+			if (agent.turns > 0) this.#card("batch", agent.id, message);
+			this.#startTurn(agent, batch, message);
+		} catch (error) {
+			if (isBackgroundJobLimitError(error)) {
+				this.#deferBatchForCapacity(agent, batch);
+				return;
+			}
+			this.#failBatchStart(agent, batch, error);
+		}
+	}
+
+	/** Return an unstarted batch to the shared queue when another pool wins the last slot. */
+	#deferBatchForCapacity(agent: WorkPoolAgent, batch: WorkPoolBatch): void {
+		const batchIndex = this.batches.indexOf(batch);
+		if (batchIndex !== -1) this.batches.splice(batchIndex, 1);
+		batch.status = "cancelled";
+		for (const item of batch.items) {
+			item.status = "queued";
+			delete item.agentId;
+			delete item.batchId;
+		}
+		const queue = this.freshAgents ? this.#freshQueue : this.#pendingQueue;
+		queue.unshift(...batch.items);
+		agent.jobId = undefined;
+		if (this.freshAgents) {
+			agent.state = "dead";
+			const index = this.agents.indexOf(agent);
+			if (index !== -1) this.agents.splice(index, 1);
+		} else {
+			// The session is still pinned to this thread. Reuse the same idle
+			// agent (including a first-turn reservation) when capacity returns.
+			agent.state = "idle";
+		}
+	}
+
+	/** Settle a batch whose synchronous setup failed before a job could run. */
+	#failBatchStart(agent: WorkPoolAgent, batch: WorkPoolBatch, error: unknown): void {
+		const message = error instanceof Error ? error.message : String(error);
+		batch.status = "failed";
+		batch.output = message;
+		for (const item of batch.items) item.status = "failed";
+		agent.jobId = undefined;
+		agent.state = "dead";
+		const index = this.agents.indexOf(agent);
+		if (index !== -1) this.agents.splice(index, 1);
+		logger.warn("workpool: batch startup failed", {
+			pool: this.name,
+			batch: batch.id,
+			error: message,
+		});
+		this.#scheduleDispatch();
+		this.#notifyDrained();
 	}
 
 	/**
@@ -629,6 +700,8 @@ export class WorkPool {
 	/** Stop accepting work and cancel items not yet assigned to a turn. */
 	close(): { dropped: string[] } {
 		this.closed = true;
+		this.#unsubscribeJobSettled?.();
+		this.#unsubscribeJobSettled = undefined;
 		const dropped: string[] = [];
 		for (const item of this.items) {
 			if (item.status !== "queued") continue;
