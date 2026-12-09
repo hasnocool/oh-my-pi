@@ -144,6 +144,34 @@ describe("AsyncJobManager", () => {
 		}
 	});
 
+	test("releases an in-flight unconsumed reservation when its worker exits", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 0 });
+		const callbackStarted = Promise.withResolvers<string>();
+		const callbackGate = Promise.withResolvers<void>();
+		try {
+			manager.requestWorkSlot(
+				"pool-worker-exit-reserved",
+				"Main",
+				1,
+				async reservationId => {
+					callbackStarted.resolve(reservationId);
+					await callbackGate.promise;
+				},
+				"worker-exit",
+			);
+			const reservationId = await callbackStarted.promise;
+			expect(manager.availableSlots).toBe(0);
+
+			manager.cancelWorkSlotsForOwner("worker-exit");
+			expect(manager.releaseWorkSlotReservation(reservationId, "worker-exit")).toBe(false);
+			expect(manager.availableSlots).toBe(1);
+			callbackGate.resolve();
+		} finally {
+			callbackGate.resolve();
+			await manager.dispose();
+		}
+	});
+
 	test("transfers a reservation to its job until that job actually settles", async () => {
 		const manager = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 0 });
 		const started = Promise.withResolvers<void>();
