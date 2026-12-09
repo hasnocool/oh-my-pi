@@ -350,7 +350,7 @@ describe("WorkPool dispatch", () => {
 		expect(waiting.items[0]?.status).toBe("completed");
 	});
 
-	it("returns an unstarted batch to the queue when another pool wins the final run slot", async () => {
+	it("requeues a batch when job registration unexpectedly rejects its granted slot", async () => {
 		const session = makeSession([], 2);
 		const manager = session.asyncJobManager!;
 		const originalRegister = manager.register.bind(manager);
@@ -367,9 +367,9 @@ describe("WorkPool dispatch", () => {
 		const workpool = pool(session, "capacity-race");
 		workpool.push(["one"]);
 
-		// Simulate the cross-thread race between checking availableSlots and
-		// registering the batch. The item must be re-queued and retried, not left
-		// marked running with no backing job.
+		// Simulate an unexpected root-side refusal after admission. The
+		// reservation must be released and the item retried, not left marked
+		// running without a backing job.
 		await until(() => gates.size === 1);
 		expect(rejectFirstBatchRegistration).toBe(false);
 		expect(registerSpy.mock.calls.filter(([, label]) => label.endsWith("-b1"))).toHaveLength(2);
