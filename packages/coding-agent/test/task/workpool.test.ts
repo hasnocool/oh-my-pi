@@ -184,24 +184,50 @@ afterEach(async () => {
 });
 
 describe("WorkPool dispatch", () => {
-	it("spawns while there is room, then queues round-robin, and dispatches to an idle agent", async () => {
+	it("keeps queued work pool-wide and hands it to whichever pinned worker becomes idle", async () => {
 		const cards: CustomMessage[] = [];
 		const session = makeSession(cards);
 		const { gates } = gatedFirstTurns();
-		stubFollowUps(undefined, id => singleResult(id, "follow-up done"));
+		const followGates = new Map<string, PromiseWithResolvers<void>>();
+		const followSpy = vi.spyOn(executor, "runSubagentFollowUpTurn").mockImplementation(async options => {
+			const gate = Promise.withResolvers<void>();
+			followGates.set(options.id, gate);
+			await gate.promise;
+			markIdle(options.id);
+			return singleResult(options.id, "follow-up done");
+		});
 		const workpool = pool(session);
 
 		expect(workpool.push(["one", "two", "three", "four"])).toEqual(["review#1", "review#2", "review#3", "review#4"]);
-		await until(() => workpool.agents.length === 2 && workpool.agents.every(agent => agent.queue.length === 1));
-		expect(workpool.agents.map(agent => agent.queue[0]?.id)).toEqual(["review#3", "review#4"]);
+		await until(
+			() => workpool.agents.length === 2 && workpool.items.slice(2).every(item => item.status === "queued"),
+		);
+		const [firstWorker, secondWorker] = workpool.agents.map(agent => agent.id);
+		if (!firstWorker || !secondWorker) throw new Error("two workpool workers were not created");
+		expect(workpool.agents.map(agent => agent.state)).toEqual(["running", "running"]);
+		expect(workpool.items.map(item => item.status)).toEqual(["running", "running", "queued", "queued"]);
 		expect(cards.map(cardMode)).toEqual(["spawned", "spawned", "queued", "queued"]);
 
-		gates.get(workpool.agents[0]!.id)?.resolve();
-		await until(() => workpool.agents[0]?.state === "idle" && workpool.agents[0]?.turns === 2);
-		workpool.push(["five"]);
-		await until(() => cards.some(card => cardMode(card) === "dispatched"));
-		expect(workpool.items[4]?.agentId).toBe(workpool.agents[0]?.id);
-		gates.get(workpool.agents[1]!.id)?.resolve();
+		// The first idle session claims only its share. The remaining item stays
+		// visible in the one pool queue for the second session to claim.
+		gates.get(firstWorker)?.resolve();
+		await until(() => followGates.has(firstWorker));
+		expect(workpool.items[2]?.agentId).toBe(firstWorker);
+		expect(workpool.items[3]?.status).toBe("queued");
+
+		gates.get(secondWorker)?.resolve();
+		await until(() => followGates.has(secondWorker));
+		expect(workpool.items[3]?.agentId).toBe(secondWorker);
+		expect(followSpy).toHaveBeenCalledTimes(2);
+		expect(workpool.batches.map(batch => batch.items.map(item => item.id))).toEqual([
+			["review#1"],
+			["review#2"],
+			["review#3"],
+			["review#4"],
+		]);
+
+		followGates.get(firstWorker)?.resolve();
+		followGates.get(secondWorker)?.resolve();
 		await finishPool(session, workpool);
 		expect(cards.map(cardMode)).toContain("completed");
 	});
@@ -217,7 +243,7 @@ describe("WorkPool dispatch", () => {
 		);
 		const workpool = pool(session, "handoff");
 		workpool.push(["first", "second"]);
-		await until(() => workpool.agents[0]?.queue.length === 1);
+		await until(() => workpool.items[1]?.status === "queued");
 		first.resolve();
 		await until(() => followSpy.mock.calls.length === 1);
 
@@ -248,7 +274,7 @@ describe("WorkPool dispatch", () => {
 		workpool.push(["warmup"]);
 		await until(() => workpool.agents[0]?.state === "running");
 		workpool.push(["failed review", "independent review"]);
-		await until(() => workpool.agents[0]?.queue.length === 2);
+		await until(() => workpool.items.slice(1).every(item => item.status === "queued"));
 		first.resolve();
 		await finishPool(session, workpool);
 
@@ -293,7 +319,7 @@ describe("WorkPool dispatch", () => {
 		expect(AgentRegistry.global().get(workerId)).toMatchObject({ status: "aborted", session: null });
 	});
 
-	it("requeues a dead agent's queued items onto another worker", async () => {
+	it("dispatches globally queued work after a worker dies without stealing its session", async () => {
 		const session = makeSession([], 2);
 		const gates = new Map<string, PromiseWithResolvers<void>>();
 		let firstId = "";
@@ -303,18 +329,25 @@ describe("WorkPool dispatch", () => {
 			const gate = Promise.withResolvers<void>();
 			gates.set(id, gate);
 			await gate.promise;
+			// The first worker deliberately has no live registry session after its
+			// turn. The other worker and replacement worker remain reusable.
 			if (id !== firstId) markIdle(id);
 			return execution(id);
 		});
 		stubFollowUps();
 		const workpool = pool(session, "requeue");
 		workpool.push(["one", "two", "three"]);
-		await until(() => workpool.agents.length === 2 && workpool.items[2]?.agentId === firstId);
+		await until(() => workpool.agents.length === 2 && workpool.items[2]?.status === "queued");
+
 		gates.get(firstId)?.resolve();
-		await until(() => workpool.items[2]?.agentId !== firstId && workpool.items[2]?.status === "running");
+		await until(
+			() => workpool.items[2]?.status === "running" && workpool.items[2]?.agentId !== firstId,
+		);
 		expect(workpool.agents.some(agent => agent.id === firstId)).toBe(false);
+		expect(gates.size).toBe(3);
 		for (const gate of gates.values()) gate.resolve();
 		await finishPool(session, workpool);
+		expect(workpool.items.every(item => item.status === "completed")).toBe(true);
 	});
 
 	it("uses the pool name as the aggregate job id and label", async () => {
@@ -474,7 +507,7 @@ describe("WorkPool model selection", () => {
 		const follow = stubFollowUps();
 		const workpool = pool(session, "models", selected);
 		workpool.push(["one", "two"]);
-		await until(() => workpool.agents[0]?.queue.length === 1);
+		await until(() => workpool.items[1]?.status === "queued");
 		first.resolve();
 		await finishPool(session, workpool);
 
