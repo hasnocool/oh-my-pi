@@ -36,7 +36,6 @@ export interface WorkPoolAgent {
 	id: string;
 	index: number;
 	state: "running" | "idle" | "dead";
-	queue: WorkPoolItem[];
 	turns: number;
 	contextTokens?: number;
 	contextWindow?: number;
@@ -108,6 +107,8 @@ interface TurnOutcome {
 }
 
 const DELIVERY_OUTPUT_LIMIT = 6_000;
+/** Keep batches bounded so a fast agent cannot monopolize the shared queue. */
+const WORKPOOL_MAX_BATCH_ITEMS = 8;
 
 /** Dispatches queued items across keep-alive subagents under one aggregate job. */
 export class WorkPool {
@@ -123,7 +124,6 @@ export class WorkPool {
 	readonly items: WorkPoolItem[] = [];
 	readonly batches: WorkPoolBatch[] = [];
 	closed = false;
-	rrCursor = 0;
 
 	#nextSeq = 1;
 	#nextAgentIndex = 1;
@@ -131,6 +131,9 @@ export class WorkPool {
 	#dispatchChain: Promise<void> = Promise.resolve();
 	#poolJobStarted = false;
 	readonly #drainWaiters: PromiseWithResolvers<void>[] = [];
+	/** Pending items belong to the pool, not to the agent that happened to be busy when they arrived. */
+	readonly #pendingQueue: WorkPoolItem[] = [];
+	/** Fresh-agent mode intentionally never reuses a completed session. */
 	readonly #freshQueue: WorkPoolItem[] = [];
 
 	constructor(session: ToolSession, options: WorkPoolCreateOptions) {
@@ -232,17 +235,35 @@ export class WorkPool {
 	}
 
 	#queueDispatch(item: WorkPoolItem): void {
+		if (this.closed || item.status !== "queued") return;
+		const queue = this.freshAgents ? this.#freshQueue : this.#pendingQueue;
+		queue.push(item);
+		if (this.freshAgents) this.#card("queued", this.name, `[${item.id}] ${item.text}`);
+		this.#scheduleDispatch();
+	}
+
+	#scheduleDispatch(): void {
 		this.#dispatchChain = this.#dispatchChain
-			.then(() => this.#dispatch(item))
+			.then(() => this.#dispatchPending())
 			.catch(error => {
-				if (item.status === "queued") item.status = "failed";
-				logger.warn("workpool: item dispatch failed", {
+				logger.warn("workpool: queue dispatch failed", {
 					pool: this.name,
-					item: item.id,
 					error: error instanceof Error ? error.message : String(error),
 				});
-				this.#notifyDrained();
+				this.#failPendingItems(error);
 			});
+	}
+
+	#failPendingItems(error: unknown): void {
+		for (const item of [...this.#pendingQueue.splice(0), ...this.#freshQueue.splice(0)]) {
+			if (item.status === "queued") item.status = "failed";
+			logger.warn("workpool: item dispatch failed", {
+				pool: this.name,
+				item: item.id,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+		this.#notifyDrained();
 	}
 
 	#contextLoad(agent: WorkPoolAgent): number {
@@ -264,70 +285,71 @@ export class WorkPool {
 		return selected;
 	}
 
-	async #dispatch(item: WorkPoolItem): Promise<void> {
-		if (this.closed || item.status !== "queued") return;
-		if (this.freshAgents) {
-			if (this.agents.length < this.limit()) {
-				await this.#spawn(item);
-			} else {
-				this.#freshQueue.push(item);
-				this.#card("queued", this.name, `[${item.id}] ${item.text}`);
+	/** Drain as much shared work as there are immediately available agent slots. */
+	async #dispatchPending(): Promise<void> {
+		while (!this.closed) {
+			if (this.freshAgents) {
+				if (this.agents.length >= this.limit()) return;
+				const item = this.#freshQueue.shift();
+				if (!item) return;
+				try {
+					await this.#spawn(item);
+				} catch (error) {
+					this.#failItem(item, error);
+				}
+				continue;
 			}
-			return;
+
+			if (this.#pendingQueue.length === 0) return;
+			const idle = this.#leastLoadedIdle();
+			if (idle) {
+				this.#drain(idle);
+				continue;
+			}
+			if (this.agents.length >= this.limit()) return;
+			const item = this.#pendingQueue.shift();
+			if (!item) return;
+			try {
+				await this.#spawn(item);
+			} catch (error) {
+				this.#failItem(item, error);
+			}
 		}
-		const idle = this.#leastLoadedIdle();
-		if (idle) {
-			item.agentId = idle.id;
-			idle.queue.push(item);
-			this.#card("dispatched", idle.id, `[${item.id}] ${item.text}`);
-			this.#drain(idle);
-			return;
-		}
-		if (this.agents.length < this.limit()) {
-			await this.#spawn(item);
-			return;
-		}
-		const busy = this.#nextBusy();
-		if (!busy) {
-			await this.#spawn(item);
-			return;
-		}
-		item.agentId = busy.id;
-		busy.queue.push(item);
-		this.#card("queued", busy.id, `[${item.id}] ${item.text}`);
+	}
+
+	#failItem(item: WorkPoolItem, error: unknown): void {
+		if (item.status === "queued") item.status = "failed";
+		logger.warn("workpool: item dispatch failed", {
+			pool: this.name,
+			item: item.id,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		this.#notifyDrained();
 	}
 
 	async #spawn(item: WorkPoolItem): Promise<void> {
 		const index = this.#nextAgentIndex++;
 		const id = await reserveStructuredSubagentId(this.session, { label: `${this.name}-${index}` });
 		if (this.closed || item.status !== "queued") return;
-		const agent: WorkPoolAgent = { id, index, state: "running", queue: [item], turns: 0 };
+		const agent: WorkPoolAgent = { id, index, state: "running", turns: 0 };
 		item.agentId = id;
 		this.agents.push(agent);
 		this.#card("spawned", id, `[${item.id}] ${item.text}`);
-		this.#drain(agent);
+		this.#drain(agent, [item]);
 	}
 
-	#nextBusy(): WorkPoolAgent | undefined {
-		if (this.agents.length === 0) return undefined;
-		for (let offset = 0; offset < this.agents.length; offset++) {
-			const index = (this.rrCursor + offset) % this.agents.length;
-			const agent = this.agents[index];
-			if (agent?.state === "running") {
-				this.rrCursor = (index + 1) % this.agents.length;
-				return agent;
-			}
-		}
-		return undefined;
-	}
-
-	#drain(agent: WorkPoolAgent): void {
-		if (agent.queue.length === 0) {
+	#drain(agent: WorkPoolAgent, initialItems?: WorkPoolItem[]): void {
+		if (this.closed) {
 			agent.state = "idle";
 			this.#notifyDrained();
 			return;
 		}
-		const items = agent.queue.splice(0);
+		const items = initialItems ?? this.#takePendingBatch();
+		if (items.length === 0) {
+			agent.state = "idle";
+			this.#notifyDrained();
+			return;
+		}
 		const id = `${agent.id}-b${agent.turns + 1}`;
 		const batch: WorkPoolBatch = {
 			id,
@@ -348,6 +370,21 @@ export class WorkPool {
 		const message = this.#batchMessage(batch);
 		if (agent.turns > 0) this.#card("batch", agent.id, message);
 		this.#startTurn(agent, batch, message);
+	}
+
+	/**
+	 * Claim only a share of the queue relative to the live agents. Unclaimed items
+	 * remain globally visible, so whichever pinned session becomes idle next can
+	 * take them. This bounds per-turn ownership and prevents queue starvation.
+	 */
+	#takePendingBatch(): WorkPoolItem[] {
+		while (this.#pendingQueue[0]?.status !== "queued" && this.#pendingQueue.length > 0) {
+			this.#pendingQueue.shift();
+		}
+		if (this.#pendingQueue.length === 0) return [];
+		const liveAgents = Math.max(1, this.agents.filter(agent => agent.state !== "dead").length);
+		const count = Math.max(1, Math.min(WORKPOOL_MAX_BATCH_ITEMS, Math.ceil(this.#pendingQueue.length / liveAgents)));
+		return this.#pendingQueue.splice(0, count).filter(item => item.status === "queued");
 	}
 
 	#batchMessage(batch: WorkPoolBatch): string {
@@ -498,24 +535,18 @@ export class WorkPool {
 			agent.state = "dead";
 			const index = this.agents.indexOf(agent);
 			if (index !== -1) this.agents.splice(index, 1);
-			const next = this.#freshQueue.shift();
-			if (next) this.#queueDispatch(next);
+			this.#scheduleDispatch();
 			this.#notifyDrained();
 			return;
 		}
 		if (yieldCleared && ref && (ref.status === "idle" || ref.status === "parked")) {
-			this.#drain(agent);
+			agent.state = "idle";
 		} else {
 			agent.state = "dead";
-			const stranded = agent.queue.splice(0);
 			const index = this.agents.indexOf(agent);
 			if (index !== -1) this.agents.splice(index, 1);
-			for (const item of stranded) {
-				item.agentId = undefined;
-				item.batchId = undefined;
-				this.#queueDispatch(item);
-			}
 		}
+		this.#scheduleDispatch();
 		this.#notifyDrained();
 	}
 
@@ -569,7 +600,7 @@ export class WorkPool {
 			agents: this.agents.map(agent => ({
 				id: agent.id,
 				state: agent.state,
-				queued: agent.queue.length,
+				queued: 0,
 				turns: agent.turns,
 				...(agent.contextTokens !== undefined ? { contextTokens: agent.contextTokens } : {}),
 				...(agent.contextWindow !== undefined ? { contextWindow: agent.contextWindow } : {}),
@@ -603,7 +634,7 @@ export class WorkPool {
 			item.status = "cancelled";
 			dropped.push(item.id);
 		}
-		for (const agent of this.agents) agent.queue.splice(0);
+		this.#pendingQueue.splice(0);
 		this.#freshQueue.splice(0);
 		this.#notifyDrained();
 		return { dropped };
