@@ -13,6 +13,8 @@ import type {
 	ModelOutcomeSample,
 	ModelPerfSample,
 	ModelPerfStats,
+	ModelValidationSample,
+	ModelValidationStats,
 } from "../../session/agent-storage";
 import { admitThroughGate, type CostCapRefusal, type CostGateApi, meterThroughGate } from "../../session/cost-gate";
 import { EventBus } from "../../utils/event-bus";
@@ -72,7 +74,9 @@ export type AgentStorageProtocol = {
 	getModelPerf: RpcMethod<[], Map<string, ModelPerfStats>>;
 	recordModelOutcome: RpcMethod<[modelKey: string, sample: ModelOutcomeSample], void>;
 	recordModelToolOutcome: RpcMethod<[modelKey: string, succeeded: boolean], void>;
+	recordModelValidationOutcome: RpcMethod<[modelKey: string, sample: ModelValidationSample], void>;
 	getModelHealth: RpcMethod<[], Map<string, ModelHealthStats>>;
+	getModelValidationStats: RpcMethod<[], Map<string, ModelValidationStats>>;
 	setModelCooldown: RpcMethod<[modelKey: string, untilMs: number], void>;
 	getModelCooldown: RpcMethod<[modelKey: string], number | undefined>;
 	clearModelCooldown: RpcMethod<[modelKey: string], void>;
@@ -275,8 +279,10 @@ export class RemoteAgentStorage
 		recordModelPerf: "call",
 		recordModelOutcome: "notify",
 		recordModelToolOutcome: "notify",
+		recordModelValidationOutcome: "notify",
 		getModelPerf: "callSync",
 		getModelHealth: "call",
+		getModelValidationStats: "call",
 		setModelCooldown: "notify",
 		getModelCooldown: "call",
 		clearModelCooldown: "notify",
