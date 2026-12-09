@@ -7,7 +7,13 @@
 import type { AssistantMessageEventStream, ServiceTier, StoredAuthCredential } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import { type ArtifactManagerApi, writeArtifact } from "../../session/artifacts";
-import type { AgentStorageApi, ModelPerfSample, ModelPerfStats } from "../../session/agent-storage";
+import type {
+	AgentStorageApi,
+	ModelHealthStats,
+	ModelOutcomeSample,
+	ModelPerfSample,
+	ModelPerfStats,
+} from "../../session/agent-storage";
 import { admitThroughGate, type CostCapRefusal, type CostGateApi, meterThroughGate } from "../../session/cost-gate";
 import { EventBus } from "../../utils/event-bus";
 import { type RemoteObject, remoteClass, type RpcMethod } from "../rpc";
@@ -64,6 +70,12 @@ export type AgentStorageProtocol = {
 		void
 	>;
 	getModelPerf: RpcMethod<[], Map<string, ModelPerfStats>>;
+	recordModelOutcome: RpcMethod<[modelKey: string, sample: ModelOutcomeSample], void>;
+	recordModelToolOutcome: RpcMethod<[modelKey: string, succeeded: boolean], void>;
+	getModelHealth: RpcMethod<[], Map<string, ModelHealthStats>>;
+	setModelCooldown: RpcMethod<[modelKey: string, untilMs: number], void>;
+	getModelCooldown: RpcMethod<[modelKey: string], number | undefined>;
+	clearModelCooldown: RpcMethod<[modelKey: string], void>;
 	claimNotice: RpcMethod<[key: string, expiresAtMs: number], boolean>;
 };
 
@@ -261,7 +273,13 @@ export class RemoteAgentStorage
 		getCache: "callSync",
 		setCache: "notify",
 		recordModelPerf: "call",
+		recordModelOutcome: "notify",
+		recordModelToolOutcome: "notify",
 		getModelPerf: "callSync",
+		getModelHealth: "callSync",
+		setModelCooldown: "notify",
+		getModelCooldown: "callSync",
+		clearModelCooldown: "notify",
 		claimNotice: "callSync",
 	})
 	implements AgentStorageApi
