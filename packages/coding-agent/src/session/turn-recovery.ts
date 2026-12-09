@@ -34,6 +34,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
 
 import type { Settings } from "../config/settings";
+import { cfgRetryPerformanceAwareFallback } from "./settings";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
 import { isEvalStateContext } from "../eval/state";
 import emptyStopRetryTemplate from "../prompts/system/empty-stop-retry.md" with { type: "text" };
@@ -49,6 +50,7 @@ import {
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
+import { rankModelCandidates } from "./model-selection";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
 import type {
 	InitialRetryFallbackState,
@@ -2115,7 +2117,13 @@ export class TurnRecovery {
 
 	/** Checks whether a fallback selector remains in cooldown. */
 	isRetryFallbackSelectorSuppressed(selector: RetryFallbackSelector): boolean {
-		return this.#host.modelRegistry.isSelectorSuppressed(selector.raw);
+		if (this.#host.modelRegistry.isSelectorSuppressed(selector.raw)) return true;
+		const modelKey = `${selector.provider}/${selector.id}`;
+		const cooldownUntil = this.#host.settings.getStorage()?.getModelCooldown(modelKey);
+		if (cooldownUntil === undefined) return false;
+		// Rehydrate the existing in-memory suppression map from the shared persistent cooldown.
+		this.#host.modelRegistry.suppressSelector(selector.raw, cooldownUntil);
+		return true;
 	}
 
 	/** Records the cooldown that should suppress a failing selector. */
@@ -2125,7 +2133,10 @@ export class TurnRecovery {
 			const reason = parseRateLimitReason(errorMessage);
 			cooldownMs = reason === "UNKNOWN" ? 5 * 60 * 1000 : calculateRateLimitBackoffMs(reason);
 		}
-		this.#host.modelRegistry.suppressSelector(currentSelector, Date.now() + cooldownMs);
+		const untilMs = Date.now() + cooldownMs;
+		this.#host.modelRegistry.suppressSelector(currentSelector, untilMs);
+		const model = parseRetryFallbackSelector(currentSelector, this.#host.modelRegistry);
+		if (model) this.#host.settings.getStorage()?.setModelCooldown(`${model.provider}/${model.id}`, untilMs);
 	}
 
 	/**
@@ -2571,8 +2582,24 @@ export class TurnRecovery {
 			!!sourceModel &&
 			sourceModel.provider === latestAssistant.provider &&
 			sourceModel.id === latestAssistant.model;
+		const performanceAware = cfgRetryPerformanceAwareFallback.get(this.#host.settings);
+		const selectionStorage = performanceAware ? this.#host.settings.getStorage() : undefined;
+		const performance = selectionStorage?.getModelPerf();
+		const health = selectionStorage?.getModelHealth();
 		for (const role of this.retryFallbackChainKeys(currentSelector)) {
-			for (const selector of this.findRetryFallbackCandidates(role, currentSelector, undefined, options)) {
+			const configuredCandidates = this.findRetryFallbackCandidates(role, currentSelector, undefined, options);
+			// Do not reorder cross-provider or non-NVIDIA chains. The NVIDIA free-endpoint
+			// profile explicitly opts in, and its authored chain remains the low-confidence prior.
+			const candidates =
+				performanceAware &&
+					selectionStorage &&
+					performance &&
+					health &&
+					configuredCandidates.length > 1 &&
+					configuredCandidates.every(candidate => candidate.provider === "nvidia")
+					? rankModelCandidates(configuredCandidates, performance, health)
+					: configuredCandidates;
+			for (const selector of candidates) {
 				if (this.isRetryFallbackSelectorSuppressed(selector)) continue;
 				// A refusal walk visits any one model at most once per turn. Without this a
 				// pair of chains naming each other alternates: each hop is a model the walk
