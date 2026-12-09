@@ -49,7 +49,8 @@ describe("AgentStorage model health telemetry", () => {
 		const reopened = await AgentStorage.open(dbPath());
 		expect(reopened.getModelCooldown("nvidia/glm-flash")).toBe(expiresAt);
 
-		vi.advanceTimersByTime(120_001);
+		vi.useFakeTimers();
+		vi.setSystemTime(expiresAt + 1);
 		expect(reopened.getModelCooldown("nvidia/glm-flash")).toBeUndefined();
 		reopened.clearModelCooldown("nvidia/glm-flash");
 		expect(reopened.getModelCooldown("nvidia/glm-flash")).toBeUndefined();
