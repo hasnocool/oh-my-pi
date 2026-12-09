@@ -61,7 +61,7 @@ const DEFAULT_IDLE_MS = 60_000;
  * handful of them share the main thread fine; past this, the main thread (which also
  * drives the TUI) gets its first helper, and one more per doubling.
  */
-export const SUBAGENT_WORKER_THRESHOLD = 9;
+export const SUBAGENT_WORKER_THRESHOLD = 1;
 
 /**
  * Worker threads the pool may use with `inFlight` subagent runs main placed (counting the
@@ -73,9 +73,11 @@ export function allowedSubagentWorkers(
 	maxWorkers: number,
 	threshold = SUBAGENT_WORKER_THRESHOLD,
 ): number {
-	const max = Math.max(0, Math.floor(maxWorkers));
-	if (max === 0 || inFlight < threshold) return 0;
-	return Math.min(max, Math.floor(Math.log2(inFlight / threshold)) + 1);
+	const max = Number.isFinite(maxWorkers) ? Math.max(0, Math.floor(maxWorkers)) : 0;
+	const runsPerWorker = Number.isFinite(threshold) ? Math.max(1, Math.floor(threshold)) : 1;
+	const runs = Number.isFinite(inFlight) ? Math.max(0, Math.floor(inFlight)) : 0;
+	if (max === 0 || runs === 0) return 0;
+	return Math.min(max, Math.floor(runs / runsPerWorker));
 }
 
 let nextThreadNumber = 1;
@@ -580,6 +582,7 @@ export function subagentWorkerPool(settings: Settings): SubagentWorkerPool | und
 	if (!processPool) {
 		const pool = new SubagentWorkerPool({
 			maxWorkers: () => (processPoolSettings ? cfgTaskWorkerThreads.get(processPoolSettings) : 0),
+			hostsOnMain: false,
 			worker: {
 				warmUp: async worker => {
 					const registry = processPoolRegistry;
