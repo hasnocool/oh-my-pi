@@ -356,8 +356,15 @@ export class WorkPool {
 				manager.releaseWorkSlotReservation(reservationId);
 				return;
 			}
-			if (request.agent) this.#drain(request.agent, request.items, reservationId);
-			else await this.#spawn(request.items, reservationId);
+			// A session may have become idle while this request waited in the root
+			// queue. Prefer that pinned session over creating another one.
+			const idle = request.agent ?? (this.freshAgents ? undefined : this.#leastLoadedIdle());
+			if (idle) {
+				this.#reservedAgents.add(idle.id);
+				this.#drain(idle, request.items, reservationId);
+			} else {
+				await this.#spawn(request.items, reservationId);
+			}
 		} catch (error) {
 			manager.releaseWorkSlotReservation(reservationId);
 			for (const item of request.items) this.#failItem(item, error);
