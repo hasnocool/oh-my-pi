@@ -99,10 +99,13 @@ describe("AsyncJobManager", () => {
 	test("auto-releases a root work-slot reservation when its callback does not consume it", async () => {
 		const manager = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 0 });
 		const granted = Promise.withResolvers<string>();
+		let requestReturned = false;
 		try {
 			manager.requestWorkSlot("pool-unused", "Main", 1, reservationId => {
+				expect(requestReturned).toBe(true);
 				granted.resolve(reservationId);
 			});
+			requestReturned = true;
 			const reservationId = await granted.promise;
 			expect(reservationId).toBe("work-slot-reservation-1");
 			await waitForCondition(() => manager.availableSlots === 1);
