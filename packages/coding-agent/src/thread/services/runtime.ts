@@ -23,12 +23,16 @@
  *   cache, fetch credentials, startup verdicts and perf samples read and write
  *   main's database; workers never open a second SQLite connection.
  *
- * Workpools stay worker-local: `WorkPoolRegistry.global()` is per thread. A
- * pool is created, driven, queried (eval `workpool()` bridge) and released by
- * its owner agent's session, which lives in exactly one thread, and its
- * dispatch spawns subagents from that thread. Its aggregate job and batch jobs
- * register on the root's `AsyncJobManager` like any job, so `proc://`, job
- * listings and the TUI see the pool's work without a main-side registry entry.
+ * Workpools stay session-local: `WorkPoolRegistry.global()` is per thread.
+ * The owner agent creates, drives, queries and releases its pools on its home
+ * thread; live subagent sessions and follow-up turns never migrate. Admission
+ * is centralized by the root `AsyncJobManager`: all worker-local pools submit
+ * FIFO requests, pools rotate round-robin, and a root-issued capacity
+ * reservation is consumed by the batch job registered back through that same
+ * worker link. Fresh child sessions still use the process-wide
+ * `SubagentWorkerPool` placement policy, while retained sessions remain
+ * pinned. Aggregate and batch jobs continue to appear in root job listings
+ * and `proc://` without moving the pool registry or session state to main.
  */
 import { CostCapError, CostGate } from "../../session/cost-gate";
 import { ArtifactManager } from "../../session/artifacts";
