@@ -934,6 +934,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#pruneWorkSlotPool(poolId: string): void {
 		const pool = this.#workSlotPools.get(poolId);
 		if (!pool || pool.active !== 0 || pool.pending.length !== 0) return;
+		// A two-phase request can exist before it is appended to the pending
+		// queue. Keep its pool record until it is activated or cancelled.
+		for (const request of this.#workSlotRequests.values()) {
+			if (request.poolId === poolId) return;
+		}
 		this.#workSlotPools.delete(poolId);
 		const index = this.#workSlotPoolOrder.indexOf(poolId);
 		if (index !== -1) {
