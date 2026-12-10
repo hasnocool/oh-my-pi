@@ -264,11 +264,7 @@ async function runWorkerCount(config: {
 					(taskCountsByProducer.get(report.producerId) ?? 0) + 1,
 				);
 				const current = statsByWorker.get(report.workerId);
-				if (
-					!current ||
-					report.busyMs > current.busyMs ||
-					report.totalRuns > current.totalRuns
-				) {
+				if (!current) {
 					statsByWorker.set(report.workerId, {
 						workerId: report.workerId,
 						busyMs: report.busyMs,
@@ -277,6 +273,15 @@ async function runWorkerCount(config: {
 						nestedCalls: report.nestedCalls,
 						nestedWaitMs: report.nestedWaitMs,
 					});
+				} else {
+					// Each result is a snapshot taken when that task completed. Merge
+					// each cumulative counter independently so late snapshots with
+					// different completion order cannot overwrite a larger value.
+					current.busyMs = Math.max(current.busyMs, report.busyMs);
+					current.totalRuns = Math.max(current.totalRuns, report.totalRuns);
+					current.maxConcurrentRuns = Math.max(current.maxConcurrentRuns, report.maxConcurrentRuns);
+					current.nestedCalls = Math.max(current.nestedCalls, report.nestedCalls);
+					current.nestedWaitMs = Math.max(current.nestedWaitMs, report.nestedWaitMs);
 				}
 			}
 
