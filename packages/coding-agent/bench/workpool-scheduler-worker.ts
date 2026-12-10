@@ -6,11 +6,11 @@
  * work so worker scheduling can be measured without provider/network noise.
  */
 import { MessagePort, parentPort } from "node:worker_threads";
-import type { ExecutorOptions, SubagentRunRequest } from "../../src/task/executor";
-import type { SingleResult } from "../../src/task/task-details";
-import { isThreadId, setCurrentThreadId } from "../../src/thread/identity";
-import type { SubagentMainApi, SubagentWorkerApi, SubagentWorkerInit } from "../../src/thread/protocol";
-import { RpcLink, type RpcFrame, type RpcMethod } from "../../src/thread/rpc";
+import type { ExecutorOptions, SubagentRunRequest } from "../src/task/executor";
+import type { SingleResult } from "../src/task/task-details";
+import { isThreadId, setCurrentThreadId } from "../src/thread/identity";
+import type { SubagentMainApi, SubagentWorkerApi, SubagentWorkerInit } from "../src/thread/protocol";
+import { RpcLink, type RpcFrame, type RpcMethod } from "../src/thread/rpc";
 
 interface BenchTaskOptions {
 	id: string;
