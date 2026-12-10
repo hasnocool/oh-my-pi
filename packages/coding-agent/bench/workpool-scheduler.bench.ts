@@ -109,7 +109,7 @@ function parseReport(result: SingleResult): BenchReport {
 	return parsed as BenchReport;
 }
 
-function makeFallbackResult(options: ExecutorOptions): SingleResult {
+async function makeFallbackResult(options: ExecutorOptions): Promise<SingleResult> {
 	const task = options as unknown as BenchTaskOptions;
 	const report: BenchReport = {
 		id: task.id,
