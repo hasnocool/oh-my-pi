@@ -107,6 +107,8 @@ function resultFor(report: BenchReport): SingleResult {
 
 async function runTask(request: SubagentRunRequest): Promise<SingleResult> {
 	const options = request.options as unknown as BenchTaskOptions;
+	const workerLink = mainLink;
+	if (!workerLink) throw new Error("workpool-scheduler-worker: RPC link is not initialized");
 	const startedAt = performance.now();
 	if (activeRuns === 0) busySince = startedAt;
 	activeRuns++;
@@ -129,7 +131,7 @@ async function runTask(request: SubagentRunRequest): Promise<SingleResult> {
 			};
 			nestedCalls++;
 			const waitStartedAt = performance.now();
-			const childResult = await link.call("runSubprocessFromWorker", childRequest);
+			const childResult = await workerLink.call("runSubprocessFromWorker", childRequest);
 			nestedWaitMs += performance.now() - waitStartedAt;
 			children.push(parseChildReport(childResult));
 		}
@@ -140,12 +142,12 @@ async function runTask(request: SubagentRunRequest): Promise<SingleResult> {
 	return resultFor(reportSnapshot(options.id, options.producerId, startedAt, children));
 }
 
-let link: RpcLink<BenchWorkerApi, SubagentMainApi> | undefined;
+let mainLink: RpcLink<BenchWorkerApi, SubagentMainApi> | undefined;
 
 function start(init: SubagentWorkerInit): void {
 	workerId = init.threadId;
 	setCurrentThreadId(init.threadId);
-	link = new RpcLink<BenchWorkerApi, SubagentMainApi>(
+	const workerLink = new RpcLink<BenchWorkerApi, SubagentMainApi>(
 		{
 			send: frame => port!.postMessage(frame),
 			listen: handler => {
@@ -160,10 +162,11 @@ function start(init: SubagentWorkerInit): void {
 			sync: { port: init.replyPort, counter: new Int32Array(init.counter) },
 		},
 	);
-	link.handle("boot", async () => {});
-	link.handle("ping", nonce => link!.callSync("ping", nonce));
-	link.handle("runSubprocess", runTask);
-	link.handle("resetBenchMetrics", () => {
+	mainLink = workerLink;
+	workerLink.handle("boot", async () => {});
+	workerLink.handle("ping", nonce => workerLink.callSync("ping", nonce));
+	workerLink.handle("runSubprocess", runTask);
+	workerLink.handle("resetBenchMetrics", () => {
 		if (activeRuns !== 0) throw new Error("cannot reset benchmark metrics while worker tasks are active");
 		busySince = 0;
 		busyMs = 0;
