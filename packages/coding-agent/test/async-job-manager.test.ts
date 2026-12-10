@@ -113,41 +113,39 @@ describe("AsyncJobManager", () => {
 		vi.restoreAllMocks();
 	});
 
-	test("isolates identically named pools owned by different worker threads", async () => {
-		const manager = new AsyncJobManager({ maxRunningJobs: 2, retentionMs: 0 });
+	test("isolates identically named pools across worker threads and session owners", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 3, retentionMs: 0 });
 		const a = Promise.withResolvers<void>();
 		const b = Promise.withResolvers<void>();
+		const c = Promise.withResolvers<void>();
 		const grants: string[] = [];
 		try {
-			requestWorkSlot(manager,
-				"same-name",
-				"Main",
-				1,
-				async () => {
-					grants.push("worker-a");
-					await a.promise;
-				},
-				"worker-a",
-			);
-			requestWorkSlot(manager,
-				"same-name",
-				"Main",
-				1,
-				async () => {
-					grants.push("worker-b");
-					await b.promise;
-				},
-				"worker-b",
-			);
-			await waitForCondition(() => grants.length === 2);
-			expect(grants).toEqual(["worker-a", "worker-b"]);
+			requestWorkSlot(manager, "same-name", "Main", 1, async () => {
+				grants.push("worker-a/main");
+				await a.promise;
+			}, "worker-a");
+			requestWorkSlot(manager, "same-name", "Main", 1, async () => {
+				grants.push("worker-b/main");
+				await b.promise;
+			}, "worker-b");
+			// WorkPoolRegistry names are scoped by ownerId inside a thread as
+			// well as by thread across the process.
+			requestWorkSlot(manager, "same-name", "ChildSession", 1, async () => {
+				grants.push("worker-a/child");
+				await c.promise;
+			}, "worker-a");
+
+			await waitForCondition(() => grants.length === 3);
+			expect(grants).toEqual(["worker-a/main", "worker-b/main", "worker-a/child"]);
 			expect(manager.availableSlots).toBe(0);
 			a.resolve();
 			b.resolve();
-			await waitForCondition(() => manager.availableSlots === 2);
+			c.resolve();
+			await waitForCondition(() => manager.availableSlots === 3);
 		} finally {
 			a.resolve();
 			b.resolve();
+			c.resolve();
 			await manager.dispose();
 		}
 	});
