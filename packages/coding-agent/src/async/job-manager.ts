@@ -439,7 +439,7 @@ interface WorkSlotRequest {
 	ownerId: string;
 	ownerKey: string;
 	onGranted: WorkSlotGranted;
-	status: "queued" | "reserved";
+	status: "created" | "queued" | "reserved";
 	reservationId?: string;
 }
 
@@ -484,6 +484,8 @@ export interface AsyncJobManagerApi {
 	onJobsChanged(listener: () => void, ids?: readonly string[]): () => void;
 	/** Queue work fairly across pools and invoke the callback on the requesting thread when admitted. */
 	requestWorkSlot(poolId: string, ownerId: string, poolLimit: number, onGranted: WorkSlotGranted): string;
+	/** Activate a request after the owner has installed its local dispatch state. */
+	activateWorkSlotRequest(requestId: string): boolean;
 	/** Cancel a pending request or release its unconsumed reservation. */
 	cancelWorkSlotRequest(requestId: string): boolean;
 	/** Release a granted reservation that could not be turned into a job. */
@@ -783,11 +785,29 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			pool.limit = limit;
 		}
 		const id = `work-slot-request-${this.#nextWorkSlotRequest++}`;
-		const request: WorkSlotRequest = { id, poolId: poolKey, ownerId, ownerKey, onGranted, status: "queued" };
+		const request: WorkSlotRequest = { id, poolId: poolKey, ownerId, ownerKey, onGranted, status: "created" };
 		this.#workSlotRequests.set(id, request);
-		pool.pending.push(id);
-		this.#scheduleWorkSlotDispatch();
 		return id;
+	}
+
+	/**
+	 * Activate a newly-created request after its owner has recorded the request
+	 * locally. This two-phase handoff prevents a remote grant callback arriving
+	 * before the worker has installed its request-to-items mapping.
+	 */
+	activateWorkSlotRequest(requestId: string, ownerKey?: string): boolean {
+		const request = this.#workSlotRequests.get(requestId);
+		if (!request || (ownerKey !== undefined && request.ownerKey !== ownerKey)) return false;
+		if (request.status === "queued" || request.status === "reserved") return true;
+		const pool = this.#workSlotPools.get(request.poolId);
+		if (!pool) {
+			this.#workSlotRequests.delete(requestId);
+			return false;
+		}
+		request.status = "queued";
+		pool.pending.push(requestId);
+		this.#scheduleWorkSlotDispatch();
+		return true;
 	}
 
 	cancelWorkSlotRequest(requestId: string, ownerKey?: string): boolean {
