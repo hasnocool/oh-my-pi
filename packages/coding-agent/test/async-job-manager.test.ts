@@ -96,6 +96,45 @@ describe("AsyncJobManager", () => {
 		vi.restoreAllMocks();
 	});
 
+	test("isolates identically named pools owned by different worker threads", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 2, retentionMs: 0 });
+		const a = Promise.withResolvers<void>();
+		const b = Promise.withResolvers<void>();
+		const grants: string[] = [];
+		try {
+			manager.requestWorkSlot(
+				"same-name",
+				"Main",
+				1,
+				async () => {
+					grants.push("worker-a");
+					await a.promise;
+				},
+				"worker-a",
+			);
+			manager.requestWorkSlot(
+				"same-name",
+				"Main",
+				1,
+				async () => {
+					grants.push("worker-b");
+					await b.promise;
+				},
+				"worker-b",
+			);
+			await waitForCondition(() => grants.length === 2);
+			expect(grants).toEqual(["worker-a", "worker-b"]);
+			expect(manager.availableSlots).toBe(0);
+			a.resolve();
+			b.resolve();
+			await waitForCondition(() => manager.availableSlots === 2);
+		} finally {
+			a.resolve();
+			b.resolve();
+			await manager.dispose();
+		}
+	});
+
 	test("auto-releases a root work-slot reservation when its callback does not consume it", async () => {
 		const manager = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 0 });
 		const granted = Promise.withResolvers<string>();
