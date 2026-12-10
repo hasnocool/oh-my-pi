@@ -1,6 +1,7 @@
 /**
- * Main-side routing of subagent runs between the main thread and pooled worker threads
- * (served there by `./services/executor`).
+ * Process-wide routing of new subagent runs between the main thread and pooled worker threads
+ * (served there by `./services/executor`). Worker-originated new runs round-trip through main
+ * for placement; live session follow-ups always return to the session's home thread.
  *
  * - {@link runSubprocessPlaced} runs the whole subagent (child session creation,
  *   monitoring, lifecycle finalization) where the pool places it: on this thread or in a
@@ -39,6 +40,13 @@ let mainLink: WorkerThreadLink | undefined;
 /** Worker thread: the link follow-up turns of sessions homed elsewhere are forwarded over. */
 export function setWorkerMainLink(link: WorkerThreadLink): void {
 	mainLink = link;
+}
+
+/** Submit a new run from this worker to main, which places it on the least-loaded host. */
+export function runSubprocessFromWorker(request: SubagentRunRequest): Promise<SingleResult> {
+	if (isMainThread()) throw new Error("executor service: only a worker can submit a worker-originated run");
+	if (!mainLink) throw new Error("executor service: worker link to main is not installed");
+	return mainLink.call("runSubprocessFromWorker", request);
 }
 
 /** What a failed result for a run lost with its worker reports. */
@@ -128,11 +136,12 @@ export async function runSubprocessPlaced(
 	pool: SubagentWorkerPool,
 	options: ExecutorOptions,
 	runHere: (options: ExecutorOptions) => Promise<SingleResult>,
+	rootThresholds?: SubagentRunRequest["rootThresholds"],
 ): Promise<SingleResult> {
 	const placed = pool.place();
 	let request: SubagentRunRequest | undefined;
 	try {
-		request = placed.worker ? subagentRunRequest(bridgeIntegrationOptions(options)) : undefined;
+		request = placed.worker ? subagentRunRequest(bridgeIntegrationOptions(options), rootThresholds) : undefined;
 	} catch (error) {
 		placed.release();
 		throw error;

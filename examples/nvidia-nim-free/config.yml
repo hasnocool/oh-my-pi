@@ -1,0 +1,64 @@
+# examples/nvidia-nim-free/config.yml
+# Merge these settings into ~/.omp/agent/config.yml.
+# Do not replace an existing config.yml without merging your current settings.
+
+modelRoles:
+  default: nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b
+  slow: nvidia/z-ai/glm-5.3-flash
+  plan: nvidia/z-ai/glm-5.3-flash
+  vision: nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b
+  task: nvidia/nvidia/nemotron-3.5-lightning-30b-a3b
+  smol: nvidia/nvidia/nemotron-3.5-bolt-e4b
+  commit: nvidia/nvidia/nemotron-3.5-bolt-e4b
+
+providers:
+  # Up to six NVIDIA requests total, with only one active request per stored key.
+  # This allows six separately enrolled accounts to serve work in parallel.
+  maxInFlightRequests:
+    nvidia: 6
+  maxInFlightRequestsPerCredential:
+    nvidia: 1
+
+task:
+  # Up to four worker threads; new subagents fill each worker before sharing capacity.
+  workerThreads: 4
+  maxConcurrency: 32
+
+# Paid GLM/DeepSeek escalation also requires a positive USD session-tree cap.
+# Choose a limit appropriate to your workload; do not copy an arbitrary default.
+# session:
+#   maxCost: 1.00
+
+retry:
+  # Rank NVIDIA fallbacks using observed reliability and speed after enough samples.
+  performanceAwareFallback: true
+  # Discover capable, explicitly free catalog models across local and hosted providers.
+  qualityAwareFallback: true
+  # Paid GLM/DeepSeek fallbacks require confirmation and a positive session.maxCost.
+  # Paid escalation fails closed when an interactive approval surface is unavailable.
+  paidFallback: confirm
+  fallbackChains:
+    nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b:
+      - nvidia/z-ai/glm-5.3-flash
+      - nvidia/nvidia/nemotron-3.5-lightning-30b-a3b
+      - nvidia/minimaxai/minimax-m3.1-flash
+      - nvidia/nvidia/nemotron-3.5-bolt-e4b
+      - zai/glm-5.3-flash
+      - deepseek/deepseek-flash
+      - zai/glm-5.3
+      - deepseek/deepseek-v4-pro
+    nvidia/z-ai/glm-5.3-flash:
+      - nvidia/nvidia/nemotron-3.5-lightning-30b-a3b
+      - nvidia/minimaxai/minimax-m3.1-flash
+      - nvidia/nvidia/nemotron-3.5-bolt-e4b
+      - zai/glm-5.3-flash
+      - deepseek/deepseek-flash
+      - zai/glm-5.3
+      - deepseek/deepseek-v4-pro
+    nvidia/nvidia/nemotron-3.5-lightning-30b-a3b:
+      - nvidia/minimaxai/minimax-m3.1-flash
+      - nvidia/nvidia/nemotron-3.5-bolt-e4b
+      - zai/glm-5.3-flash
+      - deepseek/deepseek-flash
+      - zai/glm-5.3
+      - deepseek/deepseek-v4-pro

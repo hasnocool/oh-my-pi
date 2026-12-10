@@ -117,6 +117,7 @@ export interface WireRegisterOptions {
 	readonly quietEligible?: boolean;
 	readonly startTime?: number;
 	readonly admitted?: boolean;
+	readonly workSlotReservationId?: string;
 	readonly outputs?: WireOutputSet;
 	readonly onRetire?: () => void | Promise<void>;
 	readonly id?: string;
@@ -164,6 +165,13 @@ export type AsyncJobManagerProtocol = {
 	setResultTail: RpcMethod<[id: string, generation: number, tail: JobResultTail | undefined], void>;
 	setEndTime: RpcMethod<[id: string, generation: number, time: number | undefined], void>;
 	onJobSettled: RpcMethod<[listener: WireCallback<[]>], WireUnsubscribe>;
+	requestWorkSlot: RpcMethod<
+		[poolId: string, ownerId: string, poolLimit: number, onGranted: WireCallback<[reservationId: string]>],
+		string
+	>;
+	activateWorkSlotRequest: RpcMethod<[requestId: string], boolean>;
+	cancelWorkSlotRequest: RpcMethod<[requestId: string], boolean>;
+	releaseWorkSlotReservation: RpcMethod<[reservationId: string], boolean>;
 	onJobsChanged: RpcMethod<[listener: WireCallback<[]>, ids: readonly string[] | undefined], WireUnsubscribe>;
 	register: RpcMethod<
 		[type: AsyncJobType, label: string, run: WireJobRun, options: WireRegisterOptions | undefined],

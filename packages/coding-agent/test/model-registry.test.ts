@@ -1291,6 +1291,22 @@ describe("ModelRegistry", () => {
 			expect(registry.find("ollama", glm.id)).toMatchObject({ omitMaxOutputTokens: true, maxTokens: 202752 });
 		});
 
+		test("preserves explicit pricing status through custom models and model overrides", () => {
+			const registry = create({
+				custom: {
+					...customProvider("openai-completions", "https://gateway.example/v1", {
+						id: "custom-free-model",
+						pricingStatus: "free",
+					}),
+					auth: "none",
+					modelOverrides: { "gpt-4o-mini": { pricingStatus: "included" } },
+				},
+			});
+			expect(registry.getError()).toBeUndefined();
+			expect(registry.find("custom", "custom-free-model")?.pricingStatus).toBe("free");
+			expect(registry.find("openai", "gpt-4o-mini")?.pricingStatus).toBe("included");
+		});
+
 		test("custom models borrow reasoning-effort pins only from a same-provider reference", () => {
 			const id = "kimi-k2.7-code";
 			const reference = resolveModelReference(id, getBundledModelReferenceIndex());

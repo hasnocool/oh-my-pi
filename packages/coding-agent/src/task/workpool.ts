@@ -31,12 +31,11 @@ export interface WorkPoolItem {
 	status: "queued" | "running" | "completed" | "failed" | "cancelled";
 }
 
-/** Keep-alive subagent and its queued work within a pool. */
+/** Keep-alive subagent session; unassigned work stays in the pool-wide queue. */
 export interface WorkPoolAgent {
 	id: string;
 	index: number;
 	state: "running" | "idle" | "dead";
-	queue: WorkPoolItem[];
 	turns: number;
 	contextTokens?: number;
 	contextWindow?: number;
@@ -108,6 +107,13 @@ interface TurnOutcome {
 }
 
 const DELIVERY_OUTPUT_LIMIT = 6_000;
+/** Keep batches bounded so a fast agent cannot monopolize the shared queue. */
+const WORKPOOL_MAX_BATCH_ITEMS = 8;
+
+/** The root AsyncJobManager uses this refusal when another thread wins the final run slot. */
+function isBackgroundJobLimitError(error: unknown): boolean {
+	return error instanceof Error && error.message.startsWith("Background job limit reached (");
+}
 
 /** Dispatches queued items across keep-alive subagents under one aggregate job. */
 export class WorkPool {
@@ -123,14 +129,18 @@ export class WorkPool {
 	readonly items: WorkPoolItem[] = [];
 	readonly batches: WorkPoolBatch[] = [];
 	closed = false;
-	rrCursor = 0;
 
 	#nextSeq = 1;
 	#nextAgentIndex = 1;
 	#lastCardTs = 0;
 	#dispatchChain: Promise<void> = Promise.resolve();
 	#poolJobStarted = false;
+	readonly #dispatchRequests = new Map<string, { items: WorkPoolItem[]; agent?: WorkPoolAgent }>();
+	readonly #reservedAgents = new Set<string>();
 	readonly #drainWaiters: PromiseWithResolvers<void>[] = [];
+	/** Pending items belong to the pool, not to the agent that happened to be busy when they arrived. */
+	readonly #pendingQueue: WorkPoolItem[] = [];
+	/** Fresh-agent mode intentionally never reuses a completed session. */
 	readonly #freshQueue: WorkPoolItem[] = [];
 
 	constructor(session: ToolSession, options: WorkPoolCreateOptions) {
@@ -142,10 +152,11 @@ export class WorkPool {
 		this.context = options.context;
 		this.customTools = options.customTools ?? [];
 		this.freshAgents = options.freshAgents ?? cfgEvalWorkpoolFreshAgents.get(session.settings);
-		if (!session.asyncJobManager) {
+		const manager = session.asyncJobManager;
+		if (!manager) {
 			throw new ToolError("workpool() needs the session's async job manager; unavailable here");
 		}
-		if (session.asyncJobManager.getJob(this.name)) {
+		if (manager.getJob(this.name)) {
 			throw new ToolError(`workpool job id "${this.name}" already exists`);
 		}
 	}
@@ -169,6 +180,7 @@ export class WorkPool {
 		}
 		this.#ensurePoolJob();
 		for (const item of queued) this.#queueDispatch(item);
+		this.#scheduleDispatch();
 		return queued.map(item => item.id);
 	}
 
@@ -232,17 +244,34 @@ export class WorkPool {
 	}
 
 	#queueDispatch(item: WorkPoolItem): void {
+		if (this.closed || item.status !== "queued") return;
+		const queue = this.freshAgents ? this.#freshQueue : this.#pendingQueue;
+		queue.push(item);
+		this.#card("queued", this.name, `[${item.id}] ${item.text}`);
+	}
+
+	#scheduleDispatch(): void {
 		this.#dispatchChain = this.#dispatchChain
-			.then(() => this.#dispatch(item))
+			.then(() => this.#dispatchPending())
 			.catch(error => {
-				if (item.status === "queued") item.status = "failed";
-				logger.warn("workpool: item dispatch failed", {
+				logger.warn("workpool: queue dispatch failed", {
 					pool: this.name,
-					item: item.id,
 					error: error instanceof Error ? error.message : String(error),
 				});
-				this.#notifyDrained();
+				this.#failPendingItems(error);
 			});
+	}
+
+	#failPendingItems(error: unknown): void {
+		for (const item of [...this.#pendingQueue.splice(0), ...this.#freshQueue.splice(0)]) {
+			if (item.status === "queued") item.status = "failed";
+			logger.warn("workpool: item dispatch failed", {
+				pool: this.name,
+				item: item.id,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+		this.#notifyDrained();
 	}
 
 	#contextLoad(agent: WorkPoolAgent): number {
@@ -255,7 +284,7 @@ export class WorkPool {
 		let selected: WorkPoolAgent | undefined;
 		let selectedLoad = Infinity;
 		for (const agent of this.agents) {
-			if (agent.state !== "idle") continue;
+			if (agent.state !== "idle" || this.#reservedAgents.has(agent.id)) continue;
 			const load = this.#contextLoad(agent);
 			if (load >= selectedLoad) continue;
 			selected = agent;
@@ -264,70 +293,134 @@ export class WorkPool {
 		return selected;
 	}
 
-	async #dispatch(item: WorkPoolItem): Promise<void> {
-		if (this.closed || item.status !== "queued") return;
-		if (this.freshAgents) {
-			if (this.agents.length < this.limit()) {
-				await this.#spawn(item);
-			} else {
-				this.#freshQueue.push(item);
-				this.#card("queued", this.name, `[${item.id}] ${item.text}`);
+	/**
+	 * Enqueue owner-affine dispatch requests at the root. The root arbitrates
+	 * capacity across every pool; this loop only decides which pinned local
+	 * session (an idle agent or a fresh spawn) should receive the next grant.
+	 */
+	#dispatchPending(): void {
+		const manager = this.session.asyncJobManager;
+		if (!manager || this.closed) return;
+		while (!this.closed) {
+			const spawnRequests = [...this.#dispatchRequests.values()].filter(request => !request.agent).length;
+			if (this.freshAgents) {
+				if (this.agents.length + spawnRequests >= this.limit()) return;
+				const item = this.#freshQueue.shift();
+				if (!item) return;
+				this.#requestDispatch([item]);
+				continue;
 			}
-			return;
+			if (this.#pendingQueue.length === 0) return;
+			const idle = this.#leastLoadedIdle();
+			if (idle) {
+				const items = this.#takePendingBatch();
+				if (items.length === 0) return;
+				this.#requestDispatch(items, idle);
+				continue;
+			}
+			if (this.agents.length + spawnRequests >= this.limit()) return;
+			const item = this.#pendingQueue.shift();
+			if (!item) return;
+			this.#requestDispatch([item]);
 		}
-		const idle = this.#leastLoadedIdle();
-		if (idle) {
-			item.agentId = idle.id;
-			idle.queue.push(item);
-			this.#card("dispatched", idle.id, `[${item.id}] ${item.text}`);
-			this.#drain(idle);
-			return;
-		}
-		if (this.agents.length < this.limit()) {
-			await this.#spawn(item);
-			return;
-		}
-		const busy = this.#nextBusy();
-		if (!busy) {
-			await this.#spawn(item);
-			return;
-		}
-		item.agentId = busy.id;
-		busy.queue.push(item);
-		this.#card("queued", busy.id, `[${item.id}] ${item.text}`);
 	}
 
-	async #spawn(item: WorkPoolItem): Promise<void> {
+	#requestDispatch(items: WorkPoolItem[], agent?: WorkPoolAgent): void {
+		const manager = this.session.asyncJobManager;
+		if (!manager || this.closed || items.length === 0) return;
+		let requestId = "";
+		try {
+			requestId = manager.requestWorkSlot(
+				this.name,
+				this.ownerId,
+				this.limit(),
+				reservationId => this.#onWorkSlotGranted(requestId, reservationId),
+			);
+			// Install the local mapping before allowing the root to dispatch a
+			// grant callback back across the worker RPC link.
+			this.#dispatchRequests.set(requestId, { items, ...(agent ? { agent } : {}) });
+			if (agent) this.#reservedAgents.add(agent.id);
+			if (!manager.activateWorkSlotRequest(requestId)) {
+				throw new ToolError(`workpool ${this.name}: root scheduler refused request activation`);
+			}
+		} catch (error) {
+			if (requestId.length > 0) {
+				this.#dispatchRequests.delete(requestId);
+				manager.cancelWorkSlotRequest(requestId);
+			}
+			if (agent) this.#reservedAgents.delete(agent.id);
+			for (const item of items) this.#failItem(item, error);
+		}
+	}
+
+	async #onWorkSlotGranted(requestId: string, reservationId: string): Promise<void> {
+		const manager = this.session.asyncJobManager;
+		const request = this.#dispatchRequests.get(requestId);
+		if (!manager || !request) {
+			manager?.releaseWorkSlotReservation(reservationId);
+			return;
+		}
+		let reservedAgent = request.agent;
+		try {
+			if (this.closed || request.items.some(item => item.status !== "queued")) {
+				manager.releaseWorkSlotReservation(reservationId);
+				return;
+			}
+			// A session may have become idle while this request waited in the root
+			// queue. Prefer that pinned session over creating another one.
+			const idle =
+				(request.agent?.state === "idle" ? request.agent : undefined) ??
+				(this.freshAgents ? undefined : this.#leastLoadedIdle());
+			if (idle) {
+				reservedAgent = idle;
+				this.#reservedAgents.add(idle.id);
+				this.#drain(idle, request.items, reservationId);
+			} else {
+				await this.#spawn(request.items, reservationId);
+			}
+		} catch (error) {
+			manager.releaseWorkSlotReservation(reservationId);
+			for (const item of request.items) this.#failItem(item, error);
+		} finally {
+			this.#dispatchRequests.delete(requestId);
+			if (request.agent) this.#reservedAgents.delete(request.agent.id);
+			if (reservedAgent) this.#reservedAgents.delete(reservedAgent.id);
+			this.#scheduleDispatch();
+		}
+	}
+
+	#failItem(item: WorkPoolItem, error: unknown): void {
+		if (item.status === "queued") item.status = "failed";
+		logger.warn("workpool: item dispatch failed", {
+			pool: this.name,
+			item: item.id,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		this.#notifyDrained();
+	}
+
+	async #spawn(items: WorkPoolItem[], reservationId: string): Promise<void> {
+		const manager = this.session.asyncJobManager;
 		const index = this.#nextAgentIndex++;
 		const id = await reserveStructuredSubagentId(this.session, { label: `${this.name}-${index}` });
-		if (this.closed || item.status !== "queued") return;
-		const agent: WorkPoolAgent = { id, index, state: "running", queue: [item], turns: 0 };
-		item.agentId = id;
-		this.agents.push(agent);
-		this.#card("spawned", id, `[${item.id}] ${item.text}`);
-		this.#drain(agent);
-	}
-
-	#nextBusy(): WorkPoolAgent | undefined {
-		if (this.agents.length === 0) return undefined;
-		for (let offset = 0; offset < this.agents.length; offset++) {
-			const index = (this.rrCursor + offset) % this.agents.length;
-			const agent = this.agents[index];
-			if (agent?.state === "running") {
-				this.rrCursor = (index + 1) % this.agents.length;
-				return agent;
-			}
+		if (this.closed || items.some(item => item.status !== "queued")) {
+			manager?.releaseWorkSlotReservation(reservationId);
+			return;
 		}
-		return undefined;
+		const agent: WorkPoolAgent = { id, index, state: "running", turns: 0 };
+		this.agents.push(agent);
+		this.#card("spawned", id, items.map(item => `[${item.id}] ${item.text}`).join("\n"));
+		this.#drain(agent, items, reservationId);
 	}
 
-	#drain(agent: WorkPoolAgent): void {
-		if (agent.queue.length === 0) {
+	#drain(agent: WorkPoolAgent, items: WorkPoolItem[], reservationId: string): void {
+		const manager = this.session.asyncJobManager;
+		if (this.closed || items.some(item => item.status !== "queued")) {
+			manager?.releaseWorkSlotReservation(reservationId);
 			agent.state = "idle";
 			this.#notifyDrained();
 			return;
 		}
-		const items = agent.queue.splice(0);
 		const id = `${agent.id}-b${agent.turns + 1}`;
 		const batch: WorkPoolBatch = {
 			id,
@@ -345,9 +438,77 @@ export class WorkPool {
 		agent.state = "running";
 		agent.jobId = batch.jobId;
 		this.batches.push(batch);
-		const message = this.#batchMessage(batch);
-		if (agent.turns > 0) this.#card("batch", agent.id, message);
-		this.#startTurn(agent, batch, message);
+		try {
+			const message = this.#batchMessage(batch);
+			if (agent.turns > 0) this.#card("batch", agent.id, message);
+			this.#startTurn(agent, batch, message, reservationId);
+		} catch (error) {
+			if (isBackgroundJobLimitError(error)) {
+				this.#deferBatchForCapacity(agent, batch, reservationId);
+				return;
+			}
+			this.#failBatchStart(agent, batch, error, reservationId);
+		}
+	}
+
+	/** Return an unstarted batch to the shared queue when another pool wins the last slot. */
+	#deferBatchForCapacity(agent: WorkPoolAgent, batch: WorkPoolBatch, reservationId: string): void {
+		this.session.asyncJobManager?.releaseWorkSlotReservation(reservationId);
+		const batchIndex = this.batches.indexOf(batch);
+		if (batchIndex !== -1) this.batches.splice(batchIndex, 1);
+		batch.status = "cancelled";
+		for (const item of batch.items) {
+			item.status = "queued";
+			delete item.agentId;
+			delete item.batchId;
+		}
+		const queue = this.freshAgents ? this.#freshQueue : this.#pendingQueue;
+		queue.unshift(...batch.items);
+		agent.jobId = undefined;
+		if (this.freshAgents) {
+			agent.state = "dead";
+			const index = this.agents.indexOf(agent);
+			if (index !== -1) this.agents.splice(index, 1);
+		} else {
+			// The session is still pinned to this thread. Reuse the same idle
+			// agent (including a first-turn reservation) when capacity returns.
+			agent.state = "idle";
+		}
+	}
+
+	/** Settle a batch whose synchronous setup failed before a job could run. */
+	#failBatchStart(agent: WorkPoolAgent, batch: WorkPoolBatch, error: unknown, reservationId: string): void {
+		this.session.asyncJobManager?.releaseWorkSlotReservation(reservationId);
+		const message = error instanceof Error ? error.message : String(error);
+		batch.status = "failed";
+		batch.output = message;
+		for (const item of batch.items) item.status = "failed";
+		agent.jobId = undefined;
+		agent.state = "dead";
+		const index = this.agents.indexOf(agent);
+		if (index !== -1) this.agents.splice(index, 1);
+		logger.warn("workpool: batch startup failed", {
+			pool: this.name,
+			batch: batch.id,
+			error: message,
+		});
+		this.#scheduleDispatch();
+		this.#notifyDrained();
+	}
+
+	/**
+	 * Claim only a share of the queue relative to the live agents. Unclaimed items
+	 * remain globally visible, so whichever pinned session becomes idle next can
+	 * take them. This bounds per-turn ownership and prevents queue starvation.
+	 */
+	#takePendingBatch(): WorkPoolItem[] {
+		while (this.#pendingQueue[0]?.status !== "queued" && this.#pendingQueue.length > 0) {
+			this.#pendingQueue.shift();
+		}
+		if (this.#pendingQueue.length === 0) return [];
+		const liveAgents = Math.max(1, this.agents.filter(agent => agent.state !== "dead").length);
+		const count = Math.max(1, Math.min(WORKPOOL_MAX_BATCH_ITEMS, Math.ceil(this.#pendingQueue.length / liveAgents)));
+		return this.#pendingQueue.splice(0, count).filter(item => item.status === "queued");
 	}
 
 	#batchMessage(batch: WorkPoolBatch): string {
@@ -358,7 +519,7 @@ export class WorkPool {
 		});
 	}
 
-	#startTurn(agent: WorkPoolAgent, batch: WorkPoolBatch, message: string): void {
+	#startTurn(agent: WorkPoolAgent, batch: WorkPoolBatch, message: string, reservationId: string): void {
 		const manager = this.session.asyncJobManager;
 		if (!manager) throw new ToolError("workpool() needs the session's async job manager; unavailable here");
 		const workPoolYieldItems: WorkPoolYieldItem[] = batch.items.map((item, index) => ({
@@ -385,6 +546,9 @@ export class WorkPool {
 				let result: SingleResult;
 				try {
 					if (agent.turns === 0) {
+						// The first session spawn re-enters the process-wide executor
+						// placer, which sends new work to the least-loaded worker.
+						// Follow-up turns below stay pinned to this session's home.
 						const execution = await runStructuredSubagent({
 							session: this.session,
 							invocationKind: "eval",
@@ -429,7 +593,7 @@ export class WorkPool {
 				}
 				return this.#settleTurn(agent, batch, result);
 			},
-			{ id: batch.id, agentId: agent.id, ownerId: this.ownerId },
+			{ id: batch.id, agentId: agent.id, ownerId: this.ownerId, workSlotReservationId: reservationId },
 		);
 		batch.jobId = jobId;
 		agent.jobId = jobId;
@@ -498,24 +662,18 @@ export class WorkPool {
 			agent.state = "dead";
 			const index = this.agents.indexOf(agent);
 			if (index !== -1) this.agents.splice(index, 1);
-			const next = this.#freshQueue.shift();
-			if (next) this.#queueDispatch(next);
+			this.#scheduleDispatch();
 			this.#notifyDrained();
 			return;
 		}
 		if (yieldCleared && ref && (ref.status === "idle" || ref.status === "parked")) {
-			this.#drain(agent);
+			agent.state = "idle";
 		} else {
 			agent.state = "dead";
-			const stranded = agent.queue.splice(0);
 			const index = this.agents.indexOf(agent);
 			if (index !== -1) this.agents.splice(index, 1);
-			for (const item of stranded) {
-				item.agentId = undefined;
-				item.batchId = undefined;
-				this.#queueDispatch(item);
-			}
 		}
+		this.#scheduleDispatch();
 		this.#notifyDrained();
 	}
 
@@ -569,7 +727,8 @@ export class WorkPool {
 			agents: this.agents.map(agent => ({
 				id: agent.id,
 				state: agent.state,
-				queued: agent.queue.length,
+				// Pending items are visible in the pool-level items.queued count, not owned by agents.
+				queued: 0,
 				turns: agent.turns,
 				...(agent.contextTokens !== undefined ? { contextTokens: agent.contextTokens } : {}),
 				...(agent.contextWindow !== undefined ? { contextWindow: agent.contextWindow } : {}),
@@ -597,13 +756,17 @@ export class WorkPool {
 	/** Stop accepting work and cancel items not yet assigned to a turn. */
 	close(): { dropped: string[] } {
 		this.closed = true;
+		const manager = this.session.asyncJobManager;
+		for (const requestId of this.#dispatchRequests.keys()) manager?.cancelWorkSlotRequest(requestId);
+		this.#dispatchRequests.clear();
+		this.#reservedAgents.clear();
 		const dropped: string[] = [];
 		for (const item of this.items) {
 			if (item.status !== "queued") continue;
 			item.status = "cancelled";
 			dropped.push(item.id);
 		}
-		for (const agent of this.agents) agent.queue.splice(0);
+		this.#pendingQueue.splice(0);
 		this.#freshQueue.splice(0);
 		this.#notifyDrained();
 		return { dropped };

@@ -765,7 +765,15 @@ export interface StreamOptions {
 	 * are not covered.
 	 */
 	maxInFlightRequests?: Record<string, number>;
-	/** Called after the provider slot is acquired, before each model dispatch; throwing refuses that attempt. */
+	/**
+	 * Optional per-credential request cap. Keys are provider ids; the limit is
+	 * applied only when the request carries a durable `credentialId`, so env and
+	 * direct-key overrides remain governed by the provider-wide cap alone.
+	 * Credential slot identity is the non-secret auth row id and is shared across
+	 * local processes through the same provider-slot broker.
+	 */
+	maxInFlightRequestsPerCredential?: Record<string, number>;
+	/** Called after all configured provider/credential slots are acquired, before dispatch. */
 	beforeDispatch?: () => void;
 	/** @internal Keep the in-flight permit until a provider's bounded terminal drain finishes. */
 	waitForTerminalDrain?: boolean;

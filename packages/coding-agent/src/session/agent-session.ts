@@ -1178,6 +1178,52 @@ export interface SessionUiTeardown {
 	rollback(): void;
 }
 
+/**
+ * Classifies explicit validator commands invoked through the built-in bash tool.
+ * This is intentionally conservative: commands hidden in scripts, aliases, or
+ * shell functions are not inferred, and no command text is persisted.
+ */
+type ModelValidationKind = "test" | "typecheck" | "lint" | "build";
+
+function modelValidationKindsForTool(toolName: string, args: unknown): ModelValidationKind[] {
+	if (toolName !== "bash" || !isRecord(args) || typeof args.command !== "string") return [];
+	const kinds = new Set<ModelValidationKind>();
+	const segments = args.command.split(/&&|\|\||[;|\n]/u);
+	for (const raw of segments) {
+		const command = raw.trim().replace(/^(?:env\s+)?(?:[A-Z_][A-Z0-9_]*=[^\s]+\s+)*/u, "");
+		if (!command) continue;
+		const packageScript = command.match(/^(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?(?:-w\s+)?(test|vitest|jest|typecheck|check-types|lint|build)\b/u)?.[1];
+		if (
+			packageScript === "test" ||
+			packageScript === "vitest" ||
+			packageScript === "jest" ||
+			/^(?:cargo|go|pytest)\s+test\b|^python\s+-m\s+(?:pytest|unittest)\b|^(?:dotnet\s+test|mvn\s+test|gradle\s+test)\b/u.test(command)
+		) {
+			kinds.add("test");
+		}
+		if (
+			packageScript === "typecheck" ||
+			packageScript === "check-types" ||
+			/^(?:(?:[^\s/]+\/)+)?(?:tsc\s+.*--noEmit|(?:npx|bunx|pnpm\s+exec|yarn\s+dlx)\s+tsc\s+.*--noEmit|(?:mypy|pyright)\b|cargo\s+check\b|go\s+vet\b)/u.test(command)
+		) {
+			kinds.add("typecheck");
+		}
+		if (
+			packageScript === "lint" ||
+			/^(?:(?:[^\s/]+\/)+)?(?:eslint\b|biome\s+(?:check|lint)\b|prettier\s+.*--check\b|ruff\s+(?:check|format\s+--check)\b|cargo\s+clippy\b)/u.test(command)
+		) {
+			kinds.add("lint");
+		}
+		if (
+			packageScript === "build" ||
+			/^(?:(?:[^\s/]+\/)+)?(?:cargo\s+build|go\s+build|dotnet\s+build|make\s+build)\b/u.test(command)
+		) {
+			kinds.add("build");
+		}
+	}
+	return [...kinds];
+}
+
 export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Cross-thread identity token (`${homeThreadId}:${snowflake}`), unique per
@@ -1302,6 +1348,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#lastAppendOnlyResolution?: { enable: boolean; providerId: string | undefined };
 	#eventListeners: AgentSessionEventListener[] = [];
 	#activeToolExecutionUpdates = new Map<string, Extract<AgentSessionEvent, { type: "tool_execution_update" }>>();
+	/** Model attribution for tool calls, retained until their terminal result arrives. */
+	#toolCallModels = new Map<string, string>();
+	/** Recognized deterministic validators for a tool call, kept only until its terminal result arrives. */
+	#toolCallValidationKinds = new Map<string, ModelValidationKind[]>();
 	/**
 	 * Calls of this logical session that returned while their background job runs. The job's settled frame
 	 * is the call's final state, which {@link #recordJobResult} persists.
@@ -2917,6 +2967,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			promptGeneration: () => this.#promptGeneration,
 			promptSequence: () => this.#promptSequence,
 			unexpectedStopAbortSignal: () => this.#postPromptTasksAbortController.signal,
+			usageFallbackConfirmer: () => this.#usageFallbackConfirmer,
 			sessionId: () => this.sessionId,
 			emitSessionEvent: (event, options) => this.#emitSessionEvent(event, options),
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
@@ -5049,16 +5100,47 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	#recordDeterministicValidationOutcome(toolCallId: string, result: AgentToolResult): void {
+		const validators = this.#toolCallValidationKinds.get(toolCallId);
+		if (!validators || validators.length === 0) return;
+		this.#toolCallValidationKinds.delete(toolCallId);
+		const details = isRecord(result.details) ? result.details : {};
+		// Non-zero exit status is a completed failure. Timeouts, cancellations,
+		// and missing exit status are inconclusive and must not poison quality data.
+		if (details.timedOut === true) return;
+		const exitCode = details.exitCode;
+		if (result.isError && (typeof exitCode !== "number" || exitCode === 0)) return;
+		const passed = !result.isError && (exitCode === undefined || exitCode === 0);
+		const storage = this.settings.getStorage();
+		const modelKey = this.#toolCallModels.get(toolCallId);
+		if (!storage || !modelKey) return;
+		for (const kind of validators) storage.recordModelValidationOutcome(modelKey, { kind, passed });
+	}
+
 	async #emitSessionEvent(event: AgentSessionEvent, options: { detachExtensions?: boolean } = {}): Promise<void> {
 		if (event.type === "tool_execution_update") {
 			// Returned background calls have no later tool result to persist their
 			// terminal frame. Keep the latest update for future focus rebuilds;
 			// logical session transitions clear the cache.
 			this.#activeToolExecutionUpdates.set(event.toolCallId, event);
-			if (isSettledJobFrame(event.partialResult.details) && this.#runningJobCalls.delete(event.toolCallId)) {
-				this.#recordJobResult(event);
+			if (isSettledJobFrame(event.partialResult.details)) {
+				this.#recordDeterministicValidationOutcome(event.toolCallId, event.partialResult);
+				const modelKey = this.#toolCallModels.get(event.toolCallId);
+				if (modelKey) {
+					this.#toolCallModels.delete(event.toolCallId);
+					this.settings.getStorage()?.recordModelToolOutcome(modelKey, !event.partialResult.isError);
+				}
+				if (this.#runningJobCalls.delete(event.toolCallId)) this.#recordJobResult(event);
 			}
 		} else if (event.type === "tool_execution_end") {
+			const jobIsRunning = asyncJobState(event.result.details) === "running";
+			// Keep attribution until a returned background job publishes its terminal frame.
+			if (!jobIsRunning) {
+				this.#recordDeterministicValidationOutcome(event.toolCallId, event.result);
+				const modelKey = this.#toolCallModels.get(event.toolCallId);
+				this.#toolCallModels.delete(event.toolCallId);
+				if (modelKey) this.settings.getStorage()?.recordModelToolOutcome(modelKey, !event.result.isError);
+			}
 			const frame = this.#activeToolExecutionUpdates.get(event.toolCallId);
 			this.#activeToolExecutionUpdates.delete(event.toolCallId);
 			if (asyncJobState(event.result.details) === "running") {
@@ -5824,6 +5906,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		if (event.type === "tool_execution_start") {
+			const issuingModel = this.model;
+			if (issuingModel) {
+				this.#toolCallModels.set(event.toolCallId, `${issuingModel.provider}/${issuingModel.id}`);
+			}
+			const validators = modelValidationKindsForTool(event.toolName, event.args);
+			if (validators.length > 0) this.#toolCallValidationKinds.set(event.toolCallId, validators);
 			this.#recordToolExecutionStart(event);
 		}
 
@@ -5944,6 +6032,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			if (event.message.role === "assistant") {
 				const assistantMsg = event.message as AssistantMessage;
+				const modelKey = `${assistantMsg.provider}/${assistantMsg.model}`;
+				// Provider requests, agent-loop refusals and harness failures are distinct
+				// outcomes. Aborted turns are not reliability samples at all.
+				const outcomeEligible =
+					assistantMsg.stopReason !== "aborted" && !assistantMsg.errorFromAgentLoop && !assistantMsg.errorInternal;
+				const requestFailed = outcomeEligible && assistantMsg.stopReason === "error";
+				const requestSucceeded = outcomeEligible && !requestFailed;
+				const failureText = assistantMsg.errorClassificationMessage ?? assistantMsg.errorMessage ?? "";
+				const storage = this.settings.getStorage();
+				if (outcomeEligible) {
+					storage?.recordModelOutcome(modelKey, {
+						success: requestSucceeded,
+						rateLimited:
+							requestFailed &&
+							(assistantMsg.errorStatus === 429 ||
+								/rate.?limit|too many requests|quota exceeded|resource exhausted/i.test(failureText)),
+						contextOverflow:
+							requestFailed && AIError.isContextOverflow(assistantMsg, this.model?.contextWindow ?? 0),
+					});
+				}
+				if (requestSucceeded) {
+					storage?.clearModelCooldown(modelKey);
+					this.#modelRegistry.clearSuppressedSelector(modelKey);
+				}
 				// Fold this turn's timing into per-model perf aggregates (drives the
 				// /models TPS/TTFT display). Errored turns measure nothing; aborted
 				// turns with reported usage are still valid throughput samples.
@@ -9678,6 +9790,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// still-cached background-task snapshot from the old conversation must not
 		// survive to be replayed by a focus rebuild in the reset session (#10447).
 		this.#activeToolExecutionUpdates.clear();
+		this.#toolCallModels.clear();
+		this.#toolCallValidationKinds.clear();
 		this.#runningJobCalls.clear();
 	}
 

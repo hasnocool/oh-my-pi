@@ -7,7 +7,15 @@
 import type { AssistantMessageEventStream, ServiceTier, StoredAuthCredential } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import { type ArtifactManagerApi, writeArtifact } from "../../session/artifacts";
-import type { AgentStorageApi, ModelPerfSample, ModelPerfStats } from "../../session/agent-storage";
+import type {
+	AgentStorageApi,
+	ModelHealthStats,
+	ModelOutcomeSample,
+	ModelPerfSample,
+	ModelPerfStats,
+	ModelValidationSample,
+	ModelValidationStats,
+} from "../../session/agent-storage";
 import { admitThroughGate, type CostCapRefusal, type CostGateApi, meterThroughGate } from "../../session/cost-gate";
 import { EventBus } from "../../utils/event-bus";
 import { type RemoteObject, remoteClass, type RpcMethod } from "../rpc";
@@ -64,6 +72,14 @@ export type AgentStorageProtocol = {
 		void
 	>;
 	getModelPerf: RpcMethod<[], Map<string, ModelPerfStats>>;
+	recordModelOutcome: RpcMethod<[modelKey: string, sample: ModelOutcomeSample], void>;
+	recordModelToolOutcome: RpcMethod<[modelKey: string, succeeded: boolean], void>;
+	recordModelValidationOutcome: RpcMethod<[modelKey: string, sample: ModelValidationSample], void>;
+	getModelHealth: RpcMethod<[], Map<string, ModelHealthStats>>;
+	getModelValidationStats: RpcMethod<[], Map<string, ModelValidationStats>>;
+	setModelCooldown: RpcMethod<[modelKey: string, untilMs: number], void>;
+	getModelCooldown: RpcMethod<[modelKey: string], number | undefined>;
+	clearModelCooldown: RpcMethod<[modelKey: string], void>;
 	claimNotice: RpcMethod<[key: string, expiresAtMs: number], boolean>;
 };
 
@@ -261,7 +277,15 @@ export class RemoteAgentStorage
 		getCache: "callSync",
 		setCache: "notify",
 		recordModelPerf: "call",
+		recordModelOutcome: "notify",
+		recordModelToolOutcome: "notify",
+		recordModelValidationOutcome: "notify",
 		getModelPerf: "callSync",
+		getModelHealth: "call",
+		getModelValidationStats: "call",
+		setModelCooldown: "notify",
+		getModelCooldown: "call",
+		clearModelCooldown: "notify",
 		claimNotice: "callSync",
 	})
 	implements AgentStorageApi

@@ -67,6 +67,21 @@ describe("ModelsConfigSchema model fields", () => {
 		expect(ModelsConfigSchema(config("cl200k"))).toBeInstanceOf(OmpErrors);
 	});
 
+	test("accepts explicit pricing status on custom models and model overrides", () => {
+		const statuses = ["free", "included", "variable", "unknown"] as const;
+		for (const pricingStatus of statuses) {
+			const config = providerWith({
+				models: [{ id: "custom-model", api: "openai-completions", pricingStatus }],
+				modelOverrides: { "catalog-model": { pricingStatus } },
+			});
+			expect(ModelsConfigSchema(config)).not.toBeInstanceOf(OmpErrors);
+		}
+		const invalid = providerWith({
+			models: [{ id: "custom-model", api: "openai-completions", pricingStatus: "unlimited" }],
+		});
+		expect(schemaErrors(invalid).some(error => error.includes("pricingStatus"))).toBe(true);
+	});
+
 	test("checks snapcompactShape variants and frame-size bounds in models and modelOverrides", () => {
 		const config = (snapcompactShape: unknown) =>
 			providerWith({

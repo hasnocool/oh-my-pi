@@ -179,6 +179,12 @@ export interface UsageFallbackConfirmation {
 	from: string;
 	to: string;
 	remainingPercent: number | undefined;
+	/** Why the fallback is being offered; reserve prompts remain backward compatible. */
+	reason?: "usage-reserve" | "paid-escalation";
+	/** Required session-tree spend ceiling when the target has paid or unknown pricing. */
+	budgetUsd?: number;
+	/** Catalog token rates in USD per million tokens; not a prediction of final request cost. */
+	catalogRatesPerMillion?: { input: number; output: number };
 }
 
 /**

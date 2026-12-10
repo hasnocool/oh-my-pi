@@ -49,6 +49,7 @@ import {
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
+import { rankModelCandidates } from "./model-selection";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
 import type {
 	InitialRetryFallbackState,
@@ -100,9 +101,13 @@ import {
 	cfgRetry,
 	cfgRetryEnabled,
 	cfgRetryModelFallback,
+	cfgRetryPerformanceAwareFallback,
+	cfgRetryQualityAwareFallback,
+	cfgRetryPaidFallback,
 	cfgRetryUsageAwareFallback,
 	cfgRetryUsageReservePct,
 	cfgRetryUsageReservePolicy,
+	cfgSessionMaxCost,
 } from "./settings";
 
 const UNEXPECTED_STOP_MAX_RETRIES = 3;
@@ -333,6 +338,8 @@ export interface TurnRecoveryHost {
 	 * the judge path need not provide it.
 	 */
 	unexpectedStopAbortSignal?(): AbortSignal;
+	/** Interactive approval surface for paid model fallback; absent in non-interactive hosts. */
+	usageFallbackConfirmer?(): UsageFallbackConfirmer | undefined;
 	sessionId(): string;
 	emitSessionEvent(event: AgentSessionEvent, options?: { detachExtensions?: boolean }): Promise<void>;
 	scheduleAgentContinue(options: {
@@ -2114,8 +2121,14 @@ export class TurnRecovery {
 	}
 
 	/** Checks whether a fallback selector remains in cooldown. */
-	isRetryFallbackSelectorSuppressed(selector: RetryFallbackSelector): boolean {
-		return this.#host.modelRegistry.isSelectorSuppressed(selector.raw);
+	async isRetryFallbackSelectorSuppressed(selector: RetryFallbackSelector): Promise<boolean> {
+		if (this.#host.modelRegistry.isSelectorSuppressed(selector.raw)) return true;
+		const modelKey = `${selector.provider}/${selector.id}`;
+		const cooldownUntil = await this.#host.settings.getStorage()?.getModelCooldown(modelKey);
+		if (cooldownUntil === undefined) return false;
+		// Rehydrate the existing in-memory suppression map from the shared persistent cooldown.
+		this.#host.modelRegistry.suppressSelector(selector.raw, cooldownUntil);
+		return true;
 	}
 
 	/** Records the cooldown that should suppress a failing selector. */
@@ -2125,7 +2138,10 @@ export class TurnRecovery {
 			const reason = parseRateLimitReason(errorMessage);
 			cooldownMs = reason === "UNKNOWN" ? 5 * 60 * 1000 : calculateRateLimitBackoffMs(reason);
 		}
-		this.#host.modelRegistry.suppressSelector(currentSelector, Date.now() + cooldownMs);
+		const untilMs = Date.now() + cooldownMs;
+		this.#host.modelRegistry.suppressSelector(currentSelector, untilMs);
+		const model = parseRetryFallbackSelector(currentSelector, this.#host.modelRegistry);
+		if (model) this.#host.settings.getStorage()?.setModelCooldown(`${model.provider}/${model.id}`, untilMs);
 	}
 
 	/**
@@ -2287,6 +2303,7 @@ export class TurnRecovery {
 					from: currentSelector,
 					to: fallback.selector.raw,
 					remainingPercent: remainingFraction === undefined ? undefined : Math.max(0, remainingFraction * 100),
+					reason: "usage-reserve",
 				},
 				signal,
 			);
@@ -2342,7 +2359,7 @@ export class TurnRecovery {
 		const stale = () => signal.aborted || !routedModelsAreEqual(this.#host.model(), currentModel);
 		for (const role of this.retryFallbackChainKeys(currentSelector, currentModel)) {
 			for (const candidate of this.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
-				if (this.isRetryFallbackSelectorSuppressed(candidate)) continue;
+				if (await this.isRetryFallbackSelectorSuppressed(candidate)) continue;
 				const resolved = resolveModelOverride([candidate.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidateModel = resolved.model ?? this.#host.modelRegistry.find(candidate.provider, candidate.id);
 				if (!candidateModel || !this.#host.modelRegistry.hasConfiguredAuth(candidateModel)) continue;
@@ -2448,6 +2465,37 @@ export class TurnRecovery {
 			throw new Error(`Retry fallback model not found: ${selector.raw}`);
 		}
 		if (cfgOffline.get(this.#host.settings) && candidate.provider !== this.#host.model()?.provider) return false;
+
+		// Paid and unknown-price candidates are never automatic defaults. They
+		// require an explicit policy, a session-tree maxCost ceiling, and (for
+		// confirm mode) an interactive approval before any model change occurs.
+		const paidOrUnknownPrice = candidate.pricingStatus !== "free" && candidate.pricingStatus !== "included";
+		if (paidOrUnknownPrice) {
+			const paidPolicy = cfgRetryPaidFallback.get(this.#host.settings);
+			const budgetUsd = cfgSessionMaxCost.get(this.#host.settings);
+			if (paidPolicy === "disabled" || budgetUsd === undefined || !(budgetUsd > 0)) return false;
+			if (paidPolicy === "confirm") {
+				const confirmer = this.#host.usageFallbackConfirmer?.();
+				const approvalSignal = options.signal ?? this.#host.unexpectedStopAbortSignal?.();
+				if (!confirmer || !approvalSignal || approvalSignal.aborted) return false;
+				const approved = await this.#confirmUsageFallback(
+					confirmer,
+					{
+						from: currentSelector,
+						to: selector.raw,
+						remainingPercent: undefined,
+						reason: "paid-escalation",
+						budgetUsd,
+						catalogRatesPerMillion: {
+							input: candidate.cost.input,
+							output: candidate.cost.output,
+						},
+					},
+					approvalSignal,
+				);
+				if (!approved || approvalSignal.aborted) return false;
+			}
+		}
 		const apiKey =
 			options.apiKey ??
 			(await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId(), { signal: options.signal }));
@@ -2571,9 +2619,80 @@ export class TurnRecovery {
 			!!sourceModel &&
 			sourceModel.provider === latestAssistant.provider &&
 			sourceModel.id === latestAssistant.model;
+		const performanceAware = cfgRetryPerformanceAwareFallback.get(this.#host.settings);
+		const qualityAware = cfgRetryQualityAwareFallback.get(this.#host.settings);
+		const selectionStorage = performanceAware || qualityAware ? this.#host.settings.getStorage() : undefined;
+		let performance: ReturnType<NonNullable<typeof selectionStorage>["getModelPerf"]> | undefined;
+		let health: Awaited<ReturnType<NonNullable<typeof selectionStorage>["getModelHealth"]>> | undefined;
+		let validation: Awaited<ReturnType<NonNullable<typeof selectionStorage>["getModelValidationStats"]>> | undefined;
+		if (selectionStorage) {
+			// Telemetry reads cross an asynchronous worker RPC; do not synchronously block the worker.
+			[performance, health, validation] = await Promise.all([
+				Promise.resolve(selectionStorage.getModelPerf()),
+				selectionStorage.getModelHealth(),
+				qualityAware ? selectionStorage.getModelValidationStats() : Promise.resolve(new Map()),
+			]);
+		}
 		for (const role of this.retryFallbackChainKeys(currentSelector)) {
-			for (const selector of this.findRetryFallbackCandidates(role, currentSelector, undefined, options)) {
-				if (this.isRetryFallbackSelectorSuppressed(selector)) continue;
+			const configuredCandidates = this.findRetryFallbackCandidates(role, currentSelector, undefined, options);
+			const allNvidia = configuredCandidates.length > 1 && configuredCandidates.every(candidate => candidate.provider === "nvidia");
+			const candidateByIdentity = new Map<string, RetryFallbackSelector>();
+			for (const selector of configuredCandidates) {
+				candidateByIdentity.set(formatRetryFallbackBaseSelector(selector), selector);
+			}
+
+			if (qualityAware) {
+				// The catalog's provider wildcard only ports the current model id;
+				// it does not enumerate a provider's roster. Add a bounded set of
+				// explicitly free, chat-capable catalog models from providers already
+				// supported by this registry. Unknown pricing is never assumed free.
+				const freeProviderIds = ["ollama", "llama.cpp", "lm-studio", "apple", "openrouter", "huggingface", "nvidia"];
+				for (const provider of freeProviderIds) {
+					const freeModels = this.#host.modelRegistry
+						.getProviderModels(provider)
+						.filter(
+							model =>
+								model.pricingStatus === "free" &&
+								model.kind === undefined &&
+								(model.supportsTools === true || model.supportsTools === undefined) &&
+								model.input.includes("text") &&
+								(sourceModel === undefined || sourceModel.input.every(modality => model.input.includes(modality))) &&
+								(model.contextWindow === null || model.contextWindow >= 4_096) &&
+								!(sourceModel !== undefined && model.provider === sourceModel.provider && model.id === sourceModel.id),
+						)
+						.slice(0, 32);
+					for (const model of freeModels) {
+						const raw = formatRetryFallbackSelector(model, this.#host.thinkingLevel());
+						const selector = parseRetryFallbackSelector(raw, this.#host.modelRegistry);
+						if (!selector) continue;
+						candidateByIdentity.set(formatRetryFallbackBaseSelector(selector), selector);
+					}
+				}
+			}
+
+			const candidatesBeforeRanking = [...candidateByIdentity.values()];
+			const shouldRank =
+				candidatesBeforeRanking.length > 1 && (qualityAware || (performanceAware && allNvidia));
+			let candidates = candidatesBeforeRanking;
+			if (shouldRank && selectionStorage && performance && health && validation) {
+				// Resolve price classification from the existing catalog/ModelRegistry;
+				// a missing or unknown price is never silently treated as free.
+				const rankedInputs = candidatesBeforeRanking.map(selector => {
+					const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
+					const model = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
+					return { selector, provider: selector.provider, id: selector.id, pricingStatus: model?.pricingStatus };
+				});
+				candidates = rankModelCandidates(
+					rankedInputs,
+					performance,
+					health,
+					undefined,
+					validation,
+					qualityAware,
+				).map(entry => entry.selector);
+			}
+			for (const selector of candidates) {
+				if (await this.isRetryFallbackSelectorSuppressed(selector)) continue;
 				// A refusal walk visits any one model at most once per turn. Without this a
 				// pair of chains naming each other alternates: each hop is a model the walk
 				// has already been refused on, and the budget no longer stops it.
@@ -2856,12 +2975,12 @@ export class TurnRecovery {
 		if (!currentModel) return false;
 		const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
 		if (currentSelector === originalSelector.raw) {
-			if (!this.isRetryFallbackSelectorSuppressed(originalSelector)) {
+			if (!(await this.isRetryFallbackSelectorSuppressed(originalSelector))) {
 				this.clearActiveRetryFallback();
 			}
 			return false;
 		}
-		if (this.isRetryFallbackSelectorSuppressed(originalSelector)) return false;
+		if (await this.isRetryFallbackSelectorSuppressed(originalSelector)) return false;
 
 		const resolvedPrimary = resolveModelOverride(
 			[originalSelector.raw],

@@ -81,6 +81,28 @@ describe("AuthStorage api-key login upsert", () => {
 		expect(rotatedKeys).toEqual(["first-kagi-key", "second-kagi-key"]);
 	});
 
+	it("retains six distinct NVIDIA API-key logins as independent accounts", async () => {
+		const expectedKeys = Array.from({ length: 6 }, (_, index) => `nvidia-account-${index + 1}-key`);
+		const keysToEnter = [...expectedKeys];
+		const controller = {
+			onAuth: () => {},
+			onPrompt: async () => keysToEnter.shift() ?? "",
+			// NVIDIA validation is optional; this deterministic non-auth failure avoids network access.
+			fetch: async () => new Response("validation unavailable in unit test", { status: 404 }),
+		};
+
+		for (let index = 0; index < expectedKeys.length; index += 1) {
+			await fixture.auth.oauth.login("nvidia", controller);
+		}
+
+		expect(countCredentialRows(fixture.dbPath, "nvidia")).toBe(6);
+		expect(countCredentialRowsByDisabledState(fixture.dbPath, "nvidia", false)).toBe(6);
+		expect(countCredentialRowsByDisabledState(fixture.dbPath, "nvidia", true)).toBe(0);
+		expect(fixture.store.listAuthCredentials("nvidia").map(entry => entry.credential)).toEqual(
+			expectedKeys.map(key => ({ type: "api_key", key, source: "login" })),
+		);
+	});
+
 	it("stores an API-key login under the rule's store-as provider, not the auth id", async () => {
 		vi.spyOn(devinCliModule, "loginDevinCliHook").mockResolvedValue("sk-ws-01-adopted");
 

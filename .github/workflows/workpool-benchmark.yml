@@ -1,0 +1,53 @@
+name: WorkPool scheduler benchmark
+
+on:
+   pull_request:
+      branches: [main]
+      paths:
+         - "packages/coding-agent/src/async/job-manager.ts"
+         - "packages/coding-agent/src/task/workpool.ts"
+         - "packages/coding-agent/src/thread/executor-routing.ts"
+         - "packages/coding-agent/src/thread/subagent-worker.ts"
+         - "packages/coding-agent/src/thread/services/**"
+         - "packages/coding-agent/bench/workpool-scheduler*"
+         - ".github/workflows/workpool-benchmark.yml"
+   workflow_dispatch:
+
+permissions:
+   contents: read
+
+concurrency:
+   group: workpool-benchmark-${{ github.event.pull_request.number || github.ref }}
+   cancel-in-progress: true
+
+jobs:
+   benchmark:
+      name: Real worker-thread scheduler benchmark
+      runs-on: ubuntu-22.04
+      timeout-minutes: 15
+      steps:
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+         - uses: ./.github/actions/bun-install
+         - name: Run real-thread scheduler benchmark
+           shell: bash
+           run: |
+              set -euo pipefail
+              report="${RUNNER_TEMP}/workpool-scheduler-benchmark.txt"
+              bun packages/coding-agent/bench/workpool-scheduler.bench.ts \
+                --workers=1,2,4,8 \
+                --rounds=3 \
+                --producers=4 \
+                --tasks-per-producer=12 \
+                --delay-ms=8 \
+                --nested-every=4 \
+                --nested-depth=2 \
+                --nested-fanout=1 | tee "$report"
+              test -s "$report"
+         - name: Upload scheduler benchmark results
+           if: always()
+           uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: workpool-scheduler-benchmark
+              path: ${{ runner.temp }}/workpool-scheduler-benchmark.txt
+              if-no-files-found: ignore
+              retention-days: 14

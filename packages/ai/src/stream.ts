@@ -139,6 +139,7 @@ interface LocalSlots {
 }
 
 let configuredProviderMaxInFlightRequests: Record<string, number> = {};
+let configuredProviderMaxInFlightRequestsPerCredential: Record<string, number> = {};
 let providerSlotBroker: ProviderSlotBroker | undefined;
 let providerInFlightWaitObserver: ((provider: string) => void) | undefined;
 const localSlots = new Map<string, LocalSlots>();
@@ -147,31 +148,63 @@ export function configureProviderMaxInFlightRequests(limits: Record<string, numb
 	configuredProviderMaxInFlightRequests = limits ?? {};
 }
 
+/** Configure a second, credential-scoped ceiling independent of the provider-wide cap. */
+export function configureProviderMaxInFlightRequestsPerCredential(
+	limits: Record<string, number> | undefined,
+): void {
+	configuredProviderMaxInFlightRequestsPerCredential = limits ?? {};
+}
+
 /** Share in-flight limits across processes through `broker`; `undefined` keeps them per process. */
 export function configureProviderSlotBroker(broker: ProviderSlotBroker | undefined): void {
 	providerSlotBroker = broker;
+}
+
+function resolveRequestLimit(
+	provider: string,
+	options: Pick<StreamOptions, "maxInFlightRequests"> | undefined,
+	configured: Record<string, number>,
+): number | undefined {
+	const limits = options?.maxInFlightRequests ?? configured;
+	const value = limits[provider];
+	if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return undefined;
+	return Math.max(1, Math.floor(value));
 }
 
 function resolveProviderInFlightLimit(
 	provider: string,
 	options?: Pick<StreamOptions, "maxInFlightRequests">,
 ): number | undefined {
-	const limits = options?.maxInFlightRequests ?? configuredProviderMaxInFlightRequests;
-	const value = limits[provider];
-	if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return undefined;
-	return Math.max(1, Math.floor(value));
+	return resolveRequestLimit(provider, options, configuredProviderMaxInFlightRequests);
+}
+
+function resolveCredentialInFlightLimit(
+	provider: string,
+	options?: Pick<StreamOptions, "maxInFlightRequestsPerCredential">,
+): number | undefined {
+	return resolveRequestLimit(provider, options, configuredProviderMaxInFlightRequestsPerCredential);
+}
+
+/** A stable, non-secret daemon/local slot scope for one stored credential row. */
+function credentialSlotScope(provider: string, credentialId: number): string {
+	return `credential:${provider}:${credentialId}`;
 }
 
 /**
- * Take one of this process's slots for `provider`, waiting in arrival order
- * while `limit` of its requests run; a waiter with a higher limit passes one
- * with a lower. Rejects with the abort reason when `signal` aborts first.
+ * Take one of this process's slots for `scopeKey`, waiting in arrival order.
+ * `providerLabel` is used for diagnostics; credential row ids and bearer bytes
+ * are never included in log events.
  */
-function acquireLocalSlot(provider: string, limit: number, signal?: AbortSignal): Promise<() => void> {
-	let slots = localSlots.get(provider);
+function acquireLocalSlot(
+	scopeKey: string,
+	limit: number,
+	signal: AbortSignal | undefined,
+	providerLabel: string,
+): Promise<() => void> {
+	let slots = localSlots.get(scopeKey);
 	if (!slots) {
 		slots = { running: 0, waiting: [] };
-		localSlots.set(provider, slots);
+		localSlots.set(scopeKey, slots);
 	}
 	const owned = slots;
 	let released = false;
@@ -179,7 +212,7 @@ function acquireLocalSlot(provider: string, limit: number, signal?: AbortSignal)
 		if (released) return;
 		released = true;
 		owned.running--;
-		grantLocalSlots(provider, owned);
+		grantLocalSlots(scopeKey, owned);
 	};
 	if (owned.running < limit) {
 		owned.running++;
@@ -187,8 +220,12 @@ function acquireLocalSlot(provider: string, limit: number, signal?: AbortSignal)
 	}
 	if (signal?.aborted)
 		return Promise.reject(signal.reason ?? new AIError.AbortError("Provider request aborted before dispatch"));
-	providerInFlightWaitObserver?.(provider);
-	logger.debug("Provider in-flight limit blocked request", { provider, limit });
+	providerInFlightWaitObserver?.(providerLabel);
+	logger.debug("Provider in-flight limit blocked request", {
+		provider: providerLabel,
+		scope: scopeKey === providerLabel ? "provider" : "credential",
+		limit,
+	});
 	const { promise, resolve, reject } = Promise.withResolvers<() => void>();
 	const waiter = {
 		limit,
@@ -198,7 +235,8 @@ function acquireLocalSlot(provider: string, limit: number, signal?: AbortSignal)
 		},
 	};
 	const onAbort = () => {
-		owned.waiting.splice(owned.waiting.indexOf(waiter), 1);
+		const index = owned.waiting.indexOf(waiter);
+		if (index !== -1) owned.waiting.splice(index, 1);
 		reject(signal?.reason ?? new AIError.AbortError("Provider request aborted before dispatch"));
 	};
 	owned.waiting.push(waiter);
@@ -206,8 +244,8 @@ function acquireLocalSlot(provider: string, limit: number, signal?: AbortSignal)
 	return promise;
 }
 
-/** Start every waiting request of `provider` that fits under its own limit, in arrival order. */
-function grantLocalSlots(provider: string, slots: LocalSlots): void {
+/** Start every waiting request that fits under its scope's limit, in arrival order. */
+function grantLocalSlots(scopeKey: string, slots: LocalSlots): void {
 	const waiting: LocalSlots["waiting"] = [];
 	for (const waiter of slots.waiting) {
 		if (slots.running < waiter.limit) {
@@ -218,18 +256,20 @@ function grantLocalSlots(provider: string, slots: LocalSlots): void {
 		}
 	}
 	slots.waiting = waiting;
-	if (slots.running === 0 && waiting.length === 0) localSlots.delete(provider);
+	if (slots.running === 0 && waiting.length === 0) localSlots.delete(scopeKey);
 }
 
-/**
- * Take a slot for a request to `provider`: one of this process's, then the
- * broker's when one is installed. Resolves with the release of both.
- */
-async function acquireProviderSlot(provider: string, limit: number, signal?: AbortSignal): Promise<() => void> {
-	const releaseLocal = await acquireLocalSlot(provider, limit, signal);
+/** Acquire one local slot and its daemon-shared counterpart for the same scope. */
+async function acquireScopedSlot(
+	scopeKey: string,
+	limit: number,
+	signal: AbortSignal | undefined,
+	providerLabel: string,
+): Promise<() => void> {
+	const releaseLocal = await acquireLocalSlot(scopeKey, limit, signal, providerLabel);
 	if (!providerSlotBroker) return releaseLocal;
 	try {
-		const releaseShared = await providerSlotBroker.acquire(provider, limit, signal);
+		const releaseShared = await providerSlotBroker.acquire(scopeKey, limit, signal);
 		return () => {
 			releaseShared();
 			releaseLocal();
@@ -240,6 +280,41 @@ async function acquireProviderSlot(provider: string, limit: number, signal?: Abo
 	}
 }
 
+/**
+ * Acquire credential capacity before provider-wide capacity. All requests use
+ * this order, so scopes cannot deadlock; holding the account slot while waiting
+ * for provider capacity also prevents one account from admitting more queued
+ * requests than its configured ceiling.
+ */
+async function acquireProviderSlots(
+	provider: string,
+	providerLimit: number | undefined,
+	credentialId: number | undefined,
+	credentialLimit: number | undefined,
+	signal?: AbortSignal,
+): Promise<() => void> {
+	const releases: Array<() => void> = [];
+	try {
+		if (credentialId !== undefined && credentialLimit !== undefined) {
+			releases.push(
+				await acquireScopedSlot(credentialSlotScope(provider, credentialId), credentialLimit, signal, provider),
+			);
+		}
+		if (providerLimit !== undefined) {
+			releases.push(await acquireScopedSlot(provider, providerLimit, signal, provider));
+		}
+	} catch (error) {
+		for (let index = releases.length - 1; index >= 0; index--) releases[index]?.();
+		throw error;
+	}
+	let released = false;
+	return () => {
+		if (released) return;
+		released = true;
+		for (let index = releases.length - 1; index >= 0; index--) releases[index]?.();
+	};
+}
+
 export const __providerInFlightForTesting = {
 	/** Observe each request that has to wait for one of this process's slots. */
 	setWaitObserver(observer: ((provider: string) => void) | undefined): void {
@@ -248,7 +323,10 @@ export const __providerInFlightForTesting = {
 };
 
 function withProviderInFlightLimit<
-	TOptions extends Pick<StreamOptions, "signal" | "maxInFlightRequests" | "beforeDispatch">,
+	TOptions extends Pick<
+		StreamOptions,
+		"signal" | "maxInFlightRequests" | "maxInFlightRequestsPerCredential" | "credentialId" | "beforeDispatch"
+	>,
 >(
 	model: Model<Api>,
 	options: TOptions | undefined,
@@ -258,8 +336,10 @@ function withProviderInFlightLimit<
 	// chokepoint — so the loop guard (which wraps this) sees healed events and all
 	// provider exits are covered by one wrap. Official first-party providers are
 	// exempt (see `healLeakedThinking`); healing is otherwise idempotent.
-	const limit = resolveProviderInFlightLimit(model.provider, options);
-	if (limit === undefined) {
+	const providerLimit = resolveProviderInFlightLimit(model.provider, options);
+	const credentialLimit =
+		options?.credentialId === undefined ? undefined : resolveCredentialInFlightLimit(model.provider, options);
+	if (providerLimit === undefined && credentialLimit === undefined) {
 		options?.beforeDispatch?.();
 		return healLeakedThinking(model, dispatch(false));
 	}
@@ -272,7 +352,13 @@ function withProviderInFlightLimit<
 			release = undefined;
 		};
 		try {
-			release = await acquireProviderSlot(model.provider, limit, options?.signal);
+			release = await acquireProviderSlots(
+				model.provider,
+				providerLimit,
+				options?.credentialId,
+				credentialLimit,
+				options?.signal,
+			);
 			if (options?.signal?.aborted) {
 				throw options.signal.reason ?? new AIError.AbortError("Provider request aborted before dispatch");
 			}

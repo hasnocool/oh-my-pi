@@ -5,7 +5,7 @@ import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models";
 import { openrouterDecisionsBaseUrl } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
-import { apiServesKind, modelKind, type ModelKind, runnerApiKind } from "@oh-my-pi/pi-catalog/types";
+import { apiServesKind, modelKind, type ModelKind, runnerApiKind, type ModelPricingStatus } from "@oh-my-pi/pi-catalog/types";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { createConfigHeaderResolver } from "./resolve-config-value";
 import { SPECIAL_MODEL_MANAGER_PROVIDER_IDS } from "./model-provider-discovery";
@@ -239,6 +239,7 @@ export interface ModelPatch {
 	tokenizer?: Model<Api>["tokenizer"];
 	supportsTools?: boolean;
 	cost?: Partial<Model<Api>["cost"]>;
+	pricingStatus?: Exclude<ModelPricingStatus, "fixed">;
 	promptCache?: Model<Api>["promptCache"];
 	contextWindow?: number;
 	/** Registry-only window preference; never patches the provider-advertised maximum. */
@@ -286,6 +287,7 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	if (patch.imageCountBudget !== undefined) result.imageCountBudget = patch.imageCountBudget;
 	if (patch.snapcompactShape !== undefined) result.snapcompactShape = patch.snapcompactShape;
 	if (patch.supportsTools !== undefined) result.supportsTools = patch.supportsTools;
+	if (patch.pricingStatus !== undefined) result.pricingStatus = patch.pricingStatus;
 	if (patch.promptCache !== undefined) {
 		result.promptCache = patch.promptCache;
 		result.promptCacheConfig = patch.promptCache;

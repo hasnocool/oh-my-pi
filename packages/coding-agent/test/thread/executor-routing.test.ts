@@ -44,6 +44,7 @@ setDefaultTimeout(120_000);
 const SCRIPT_ID = Bun.randomUUIDv7("hex");
 const HANG_TASK = `omp-test-scripted-hang-${SCRIPT_ID}`;
 const BG_JOB_TASK = `omp-test-scripted-bg-job-${SCRIPT_ID}`;
+const NESTED_TASK = `omp-test-scripted-nested-task-${SCRIPT_ID}`;
 /** In the routed agent's system prompt only, so a request without it is never the run's own turn. */
 const AGENT_MARKER = `omp-test-agent-${SCRIPT_ID}`;
 
@@ -164,6 +165,8 @@ class FakeModelServer {
 		let reply: Reply = { text: "pong" };
 		if (runTurn && last?.role === "tool") {
 			reply = { text: `tool said: ${messageText(last.content)}` };
+		} else if (runTurn && userText.includes(NESTED_TASK)) {
+			reply = { tool: "task", args: { task: "nested child ping" } };
 		} else if (runTurn && userText.includes(BG_JOB_TASK)) {
 			reply = { tool: "bash", args: { command: "echo bg-done", timeout: 1 } };
 		} else if (runTurn && userText.includes(HANG_TASK)) {
@@ -183,7 +186,8 @@ const AGENT: AgentDefinition = {
 	description: "routing test agent",
 	systemPrompt: `You are a test agent (${AGENT_MARKER}).`,
 	source: "bundled",
-	tools: ["read", "bash"],
+	tools: ["read", "bash", "task"],
+	spawns: "*",
 };
 
 let root: string;
@@ -235,6 +239,7 @@ beforeEach(async () => {
 	await modelRegistry.refresh();
 	settings = Settings.isolated({
 		"task.agentIdleTtlMs": 0,
+		"task.maxRecursionDepth": 2,
 		"task.completionProbe": false,
 		"compaction.enabled": false,
 		"retry.enabled": false,
@@ -254,7 +259,7 @@ beforeEach(async () => {
 			status: String(Reflect.get(payload, "status")),
 		});
 	});
-	// Every run goes to a worker here (no concurrency needed); placement itself is covered in subagent-worker.test.ts.
+	// Default tests use one worker; the nested-spawn case raises this to two to exercise cross-worker placement.
 	pool = new SubagentWorkerPool({
 		maxWorkers: () => 1,
 		idleMs: 600_000,
@@ -322,6 +327,33 @@ function rootSession(): AgentSession {
 }
 
 describe("subagent runs routed into pooled workers", () => {
+	it("routes a nested spawn from a worker through main to a different worker without moving the parent session", async () => {
+		const nestedPool = new SubagentWorkerPool({
+			maxWorkers: () => 2,
+			idleMs: 600_000,
+			hostsOnMain: false,
+			worker: { initTimeoutMs: 60_000 },
+		});
+		setSubagentWorkerPoolForTests(nestedPool);
+		cleanups.push(() => nestedPool.dispose());
+
+		const result = await runSubprocess(runOptions("NestedParent", NESTED_TASK));
+		expect(result.error).toBeUndefined();
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toContain("tool said:");
+
+		const parent = AgentRegistry.global().get("NestedParent");
+		const parentSession = mirrorOf(parent?.session);
+		const child = AgentRegistry.global().list().find(ref => ref.parentId === "NestedParent");
+		if (!child?.session) throw new Error("nested subagent was not registered with a live session");
+		const childSession = mirrorOf(child.session);
+
+		expect(parentSession.home).not.toBe(childSession.home);
+		expect(nestedPool.workers()).toHaveLength(2);
+		expect(nestedPool.forThread(parentSession.home)?.alive).toBe(true);
+		expect(nestedPool.forThread(childSession.home)?.alive).toBe(true);
+	});
+
 	it("warms a worker with a throwaway session sealed off from main, then runs subagents there", async () => {
 		const failures: string[] = [];
 		const unregister = logger.registerLogSink(event => {

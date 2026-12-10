@@ -91,9 +91,294 @@ const STALE_ASYNC_RESULT = yieldQueueStaleMessage("async-result");
 const DELIVERY_FAILED = "Async job completion delivery failed";
 const STRUCTURED = { source: "caller", mode: "permissive", status: "valid", data: { count: 7 } } as const;
 
+/** Mirrors the WorkPool's request/register-local-state/activate handoff. */
+function requestWorkSlot(
+	manager: AsyncJobManager,
+	poolId: string,
+	ownerId: string,
+	poolLimit: number,
+	onGranted: (reservationId: string) => void | Promise<void>,
+	ownerKey = "main",
+): string {
+	const requestId = manager.requestWorkSlot(poolId, ownerId, poolLimit, onGranted, ownerKey);
+	if (!manager.activateWorkSlotRequest(requestId, ownerKey)) {
+		manager.cancelWorkSlotRequest(requestId, ownerKey);
+		throw new Error(`Could not activate work-slot request ${requestId}`);
+	}
+	return requestId;
+}
+
 describe("AsyncJobManager", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
+	});
+
+	test("isolates identically named pools across worker threads and session owners", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 3, retentionMs: 0 });
+		const a = Promise.withResolvers<void>();
+		const b = Promise.withResolvers<void>();
+		const c = Promise.withResolvers<void>();
+		const grants: string[] = [];
+		try {
+			requestWorkSlot(manager, "same-name", "Main", 1, async () => {
+				grants.push("worker-a/main");
+				await a.promise;
+			}, "worker-a");
+			requestWorkSlot(manager, "same-name", "Main", 1, async () => {
+				grants.push("worker-b/main");
+				await b.promise;
+			}, "worker-b");
+			// WorkPoolRegistry names are scoped by ownerId inside a thread as
+			// well as by thread across the process.
+			requestWorkSlot(manager, "same-name", "ChildSession", 1, async () => {
+				grants.push("worker-a/child");
+				await c.promise;
+			}, "worker-a");
+
+			await waitForCondition(() => grants.length === 3);
+			expect(grants).toEqual(["worker-a/main", "worker-b/main", "worker-a/child"]);
+			expect(manager.availableSlots).toBe(0);
+			a.resolve();
+			b.resolve();
+			c.resolve();
+			await waitForCondition(() => manager.availableSlots === 3);
+		} finally {
+			a.resolve();
+			b.resolve();
+			c.resolve();
+			await manager.dispose();
+		}
+	});
+
+	test("does not dispatch an owner request until the worker activates its local mapping", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 0 });
+		let callbackCalled = false;
+		try {
+			const requestId = manager.requestWorkSlot(
+				"pool-delayed-activation",
+				"Main",
+				1,
+				() => {
+					callbackCalled = true;
+				},
+				"worker-a",
+			);
+			await scheduler.yield();
+			expect(callbackCalled).toBe(false);
+			expect(manager.availableSlots).toBe(1);
+			expect(manager.activateWorkSlotRequest(requestId, "worker-b")).toBe(false);
+			expect(manager.activateWorkSlotRequest(requestId, "worker-a")).toBe(true);
+			await waitForCondition(() => callbackCalled);
+			await waitForCondition(() => manager.availableSlots === 1);
+		} finally {
+			await manager.dispose();
+		}
+	});
+
+	test("auto-releases a root work-slot reservation when its callback does not consume it", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 0 });
+		const granted = Promise.withResolvers<string>();
+		let requestReturned = false;
+		try {
+			requestWorkSlot(manager,"pool-unused", "Main", 1, reservationId => {
+				expect(requestReturned).toBe(true);
+				granted.resolve(reservationId);
+			});
+			requestReturned = true;
+			const reservationId = await granted.promise;
+			expect(reservationId).toBe("work-slot-reservation-1");
+			await waitForCondition(() => manager.availableSlots === 1);
+			expect(manager.availableSlots).toBe(1);
+		} finally {
+			await manager.dispose();
+		}
+	});
+
+	test("drops pending work-slot requests when their owner worker exits", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 0 });
+		const blocker = Promise.withResolvers<void>();
+		let callbackCalled = false;
+		try {
+			const blockerId = manager.register("task", "worker-exit-blocker", async () => {
+				await blocker.promise;
+				return "released";
+			});
+			requestWorkSlot(manager,
+				"pool-worker-exit",
+				"Main",
+				1,
+				() => {
+					callbackCalled = true;
+				},
+				"worker-exit",
+			);
+			manager.cancelWorkSlotsForOwner("worker-exit");
+			blocker.resolve();
+			await manager.getJob(blockerId)!.promise;
+			await waitForCondition(() => manager.availableSlots === 1);
+			expect(callbackCalled).toBe(false);
+		} finally {
+			blocker.resolve();
+			await manager.dispose();
+		}
+	});
+
+	test("releases an in-flight unconsumed reservation when its worker exits", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 0 });
+		const callbackStarted = Promise.withResolvers<string>();
+		const callbackGate = Promise.withResolvers<void>();
+		try {
+			requestWorkSlot(manager,
+				"pool-worker-exit-reserved",
+				"Main",
+				1,
+				async reservationId => {
+					callbackStarted.resolve(reservationId);
+					await callbackGate.promise;
+				},
+				"worker-exit",
+			);
+			const reservationId = await callbackStarted.promise;
+			expect(manager.availableSlots).toBe(0);
+
+			manager.cancelWorkSlotsForOwner("worker-exit");
+			expect(manager.releaseWorkSlotReservation(reservationId, "worker-exit")).toBe(false);
+			expect(manager.availableSlots).toBe(1);
+			callbackGate.resolve();
+		} finally {
+			callbackGate.resolve();
+			await manager.dispose();
+		}
+	});
+
+	test("transfers a reservation to its job until that job actually settles", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 0 });
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const registered = Promise.withResolvers<string>();
+		try {
+			requestWorkSlot(manager,"pool-job-transfer", "Main", 1, reservationId => {
+				const jobId = manager.register(
+					"task",
+					"reserved-work",
+					async () => {
+						started.resolve();
+						await finish.promise;
+						return "finished";
+					},
+					{ ownerId: "Main", workSlotReservationId: reservationId },
+				);
+				registered.resolve(jobId);
+			});
+			const jobId = await registered.promise;
+			await started.promise;
+			expect(manager.availableSlots).toBe(0);
+			expect(manager.getJob(jobId)).toMatchObject({ status: "running", label: "reserved-work" });
+
+			finish.resolve();
+			await manager.getJob(jobId)!.promise;
+			await waitForCondition(() => manager.availableSlots === 1);
+			expect(manager.getJob(jobId)?.status).toBe("completed");
+		} finally {
+			finish.resolve();
+			await manager.dispose();
+		}
+	});
+
+	test("admits pools round-robin without exceeding the root reservation capacity", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 2, retentionMs: 0 });
+		const labels = ["a1", "a2", "b1", "b2"] as const;
+		const gates = new Map<(typeof labels)[number], PromiseWithResolvers<void>>(
+			labels.map(label => [label, Promise.withResolvers<void>()] as const),
+		);
+		const grants: string[] = [];
+		try {
+			requestWorkSlot(manager,"pool-a", "Main", 2, async () => {
+				grants.push("a1");
+				await gates.get("a1")!.promise;
+			});
+			requestWorkSlot(manager,"pool-a", "Main", 2, async () => {
+				grants.push("a2");
+				await gates.get("a2")!.promise;
+			});
+			requestWorkSlot(manager,"pool-b", "Main", 2, async () => {
+				grants.push("b1");
+				await gates.get("b1")!.promise;
+			});
+			requestWorkSlot(manager,"pool-b", "Main", 2, async () => {
+				grants.push("b2");
+				await gates.get("b2")!.promise;
+			});
+
+			await waitForCondition(() => grants.length === 2);
+			expect(grants).toEqual(["a1", "b1"]);
+			expect(manager.availableSlots).toBe(0);
+
+			gates.get("a1")!.resolve();
+			await waitForCondition(() => grants.length === 3);
+			expect(grants).toEqual(["a1", "b1", "a2"]);
+			expect(manager.availableSlots).toBe(0);
+
+			gates.get("b1")!.resolve();
+			await waitForCondition(() => grants.length === 4);
+			expect(grants).toEqual(["a1", "b1", "a2", "b2"]);
+			gates.get("a2")!.resolve();
+			gates.get("b2")!.resolve();
+			await waitForCondition(() => manager.availableSlots === 2);
+		} finally {
+			for (const gate of gates.values()) gate.resolve();
+			await manager.dispose();
+		}
+	});
+
+	test("only the requesting worker can cancel or release its work-slot reservation", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 0 });
+		const callbackStarted = Promise.withResolvers<string>();
+		const callbackGate = Promise.withResolvers<void>();
+		const blocker = Promise.withResolvers<void>();
+		let pendingCallbackCalled = false;
+		try {
+			requestWorkSlot(manager,
+				"pool-owned-reservation",
+				"Main",
+				1,
+				async reservationId => {
+					callbackStarted.resolve(reservationId);
+					await callbackGate.promise;
+				},
+				"worker-a",
+			);
+			const reservationId = await callbackStarted.promise;
+			expect(manager.releaseWorkSlotReservation(reservationId, "worker-b")).toBe(false);
+			expect(manager.availableSlots).toBe(0);
+			expect(manager.releaseWorkSlotReservation(reservationId, "worker-a")).toBe(true);
+			callbackGate.resolve();
+			await waitForCondition(() => manager.availableSlots === 1);
+
+			const blockerId = manager.register("task", "owner-scope-blocker", async () => {
+				await blocker.promise;
+				return "released";
+			});
+			const requestId = requestWorkSlot(manager,
+				"pool-owned-pending",
+				"Main",
+				1,
+				() => {
+					pendingCallbackCalled = true;
+				},
+				"worker-a",
+			);
+			expect(manager.cancelWorkSlotRequest(requestId, "worker-b")).toBe(false);
+			expect(manager.cancelWorkSlotRequest(requestId, "worker-a")).toBe(true);
+			blocker.resolve();
+			await manager.getJob(blockerId)!.promise;
+			await waitForCondition(() => manager.availableSlots === 1);
+			expect(pendingCallbackCalled).toBe(false);
+		} finally {
+			callbackGate.resolve();
+			blocker.resolve();
+			await manager.dispose();
+		}
 	});
 
 	test("forwards progress, swallows progress callback errors, and delivers completion", async () => {

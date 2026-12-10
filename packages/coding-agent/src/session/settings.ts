@@ -30,7 +30,11 @@ import { compileModelPatterns } from "../utils/model-patterns";
 import { DEFAULT_USAGE_RESERVE_PCT } from "@oh-my-pi/pi-ai/auth-storage";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { configureCodexAccessPrograms } from "@oh-my-pi/pi-ai/providers/openai-codex/access-programs";
-import { configureProviderMaxInFlightRequests, configureProviderSlotBroker } from "@oh-my-pi/pi-ai/stream";
+import {
+	configureProviderMaxInFlightRequests,
+	configureProviderMaxInFlightRequestsPerCredential,
+	configureProviderSlotBroker,
+} from "@oh-my-pi/pi-ai/stream";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { formatKeyHint } from "../ui/keys/hints";
 import { AUTO_THINKING, getConfiguredThinkingLevelMetadata, getThinkingLevelMetadata } from "../thinking/levels";
@@ -255,7 +259,26 @@ export const cfgProvidersMaxInFlightRequests = register({
 effect(cfgProvidersMaxInFlightRequests, limits =>
 	configureProviderMaxInFlightRequests(normalizeProviderMaxInFlightRequests(limits)),
 );
-// The limits bind every omp process of this config root, through the daemon.
+
+export const cfgProvidersMaxInFlightRequestsPerCredential = register({
+	id: "providers.maxInFlightRequestsPerCredential",
+	type: "record",
+	default: EMPTY_NUMBER_RECORD,
+	validate: validateProviderMaxInFlightRequests,
+	normalize: validateProviderMaxInFlightRequests,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Max In-Flight Requests Per Credential",
+		description:
+			"Maximum concurrent LLM requests using one stored credential row. Shared across local OMP processes with this config root. Requires a resolved stored credential; environment and direct-key overrides use only the provider-wide limit.",
+	},
+});
+effect(cfgProvidersMaxInFlightRequestsPerCredential, limits =>
+	configureProviderMaxInFlightRequestsPerCredential(normalizeProviderMaxInFlightRequests(limits)),
+);
+
+// Both limit dimensions bind every omp process of this config root through the same daemon slot broker.
 configureProviderSlotBroker(new DaemonProviderSlots());
 
 export const cfgImagesDescribeForTextModels = register({
@@ -920,6 +943,52 @@ export const cfgRetryModelFallback = register({
 	},
 });
 
+/** Rank configured fallback candidates using observed reliability and speed once sample counts justify it. */
+export const cfgRetryPerformanceAwareFallback = register({
+	id: "retry.performanceAwareFallback",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Performance-Aware Fallback Ranking",
+		description:
+			"Within an all-NVIDIA fallback chain, use observed request reliability, tool success, throughput and first-token latency to rank eligible models. Configured order remains the prior until at least two candidates have five measured requests.",
+	},
+});
+
+/** Rank free-first fallback candidates across providers using catalog pricing and observed quality. */
+export const cfgRetryQualityAwareFallback = register({
+	id: "retry.qualityAwareFallback",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Quality-Aware Cross-Provider Fallback",
+		description: "Rank configured fallback chains across providers. Explicitly free/included models are preferred; deterministic validator outcomes help identify models that actually complete coding tasks. Unknown prices are never assumed free.",
+	},
+});
+
+/** Paid retry fallbacks are opt-in and require a session-tree spend ceiling. */
+export const cfgRetryPaidFallback = register({
+	id: "retry.paidFallback",
+	type: "enum",
+	values: ["disabled", "confirm", "auto"] as const,
+	default: "disabled" as const,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Paid Model Escalation",
+		description: "Disabled: never use paid/unknown-price models as automatic fallbacks. Confirm: require an explicit approval and session.maxCost. Auto: allow configured paid fallbacks only with session.maxCost set; the existing cost gate still enforces the session-tree ceiling.",
+		options: [
+			{ value: "disabled", label: "Disabled", description: "Never automatically escalate to paid or unknown-price models" },
+			{ value: "confirm", label: "Confirm each escalation", description: "Require approval for each paid fallback and a session spend ceiling" },
+			{ value: "auto", label: "Automatic within budget", description: "Allow paid fallback automatically, but only with a session spend ceiling" },
+		],
+	},
+});
+
 export const cfgRetryFallbackOn = register({
 	id: "retry.fallbackOn",
 	type: "enum",
@@ -1066,6 +1135,9 @@ export const cfgRetry = combine({
 	maxDelayMs: cfgRetryMaxDelayMs,
 	waitForUsageReset: cfgRetryWaitForUsageReset,
 	modelFallback: cfgRetryModelFallback,
+	performanceAwareFallback: cfgRetryPerformanceAwareFallback,
+	qualityAwareFallback: cfgRetryQualityAwareFallback,
+	paidFallback: cfgRetryPaidFallback,
 	fallbackOn: cfgRetryFallbackOn,
 	rateLimitWalksChain: cfgRetryRateLimitWalksChain,
 	usageAwareFallback: cfgRetryUsageAwareFallback,

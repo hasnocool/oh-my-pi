@@ -5,6 +5,7 @@ import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock
 import {
 	__providerInFlightForTesting,
 	configureProviderMaxInFlightRequests,
+	configureProviderMaxInFlightRequestsPerCredential,
 	configureProviderSlotBroker,
 	stream,
 	streamSimple,
@@ -23,6 +24,7 @@ function context(): Context {
 afterEach(() => {
 	clearCustomApis();
 	configureProviderMaxInFlightRequests(undefined);
+	configureProviderMaxInFlightRequestsPerCredential(undefined);
 	configureProviderSlotBroker(undefined);
 	__providerInFlightForTesting.setWaitObserver(undefined);
 });
@@ -113,6 +115,41 @@ async function expectPermitHeldUntilTail(
 }
 
 describe("provider in-flight request limits", () => {
+	test("limits requests per stored credential without serializing different accounts", async () => {
+		registerMockApi();
+		const gated = gatedMock();
+		const first = streamSimple(gated.mock.model, context(), {
+			apiKey: async () => ({ apiKey: "nvidia-key-101", credentialId: 101 }),
+			maxInFlightRequests: { tests: 2 },
+			maxInFlightRequestsPerCredential: { tests: 1 },
+		}).result();
+		await gated.started;
+
+		const secondWaiting = nextLimiterWait();
+		const second = streamSimple(gated.mock.model, context(), {
+			apiKey: async () => ({ apiKey: "nvidia-key-101", credentialId: 101 }),
+			maxInFlightRequests: { tests: 2 },
+			maxInFlightRequestsPerCredential: { tests: 1 },
+		}).result();
+		await secondWaiting;
+
+		// A different durable credential id has independent capacity while account 101 is busy.
+		const otherAccount = await streamSimple(gated.mock.model, context(), {
+			apiKey: async () => ({ apiKey: "nvidia-key-202", credentialId: 202 }),
+			maxInFlightRequests: { tests: 2 },
+			maxInFlightRequestsPerCredential: { tests: 1 },
+		}).result();
+		expect(otherAccount.content).toEqual([{ type: "text", text: "reply 2" }]);
+		expect(gated.maxActive()).toBe(2);
+
+		gated.release();
+		const results = await Promise.all([first, second]);
+		expect(results.map(message => message.content)).toEqual([
+			[{ type: "text", text: "reply 1" }],
+			[{ type: "text", text: "reply 3" }],
+		]);
+		expect(gated.mock.calls).toHaveLength(3);
+	});
 	test("serializes concurrent streamSimple calls for the same provider", async () => {
 		registerMockApi();
 		const gated = gatedMock();

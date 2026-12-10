@@ -353,6 +353,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 			"cacheRead?": "number",
 			"cacheWrite?": "number",
 		},
+		"pricingStatus?": '"free" | "included" | "variable" | "unknown"',
 		"promptCache?": {
 			"short?": "number",
 			"long?": "number",

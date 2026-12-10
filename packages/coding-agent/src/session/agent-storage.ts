@@ -47,6 +47,96 @@ type ModelPerfRow = {
 	ttft_ms: number;
 };
 
+/** Request outcome metadata persisted independently from speed measurements. */
+export interface ModelOutcomeSample {
+	success: boolean;
+	rateLimited?: boolean;
+	contextOverflow?: boolean;
+}
+
+/** Deterministic validation surfaces whose outcomes provide task-quality evidence. */
+export type ModelValidationKind = "test" | "typecheck" | "lint" | "build";
+
+export interface ModelValidationSample {
+	kind: ModelValidationKind;
+	passed: boolean;
+}
+
+export interface ModelValidationKindStats {
+	runs: number;
+	passes: number;
+	failures: number;
+	lastRunAtMs: number | null;
+}
+
+export interface ModelValidationStats {
+	runs: number;
+	passes: number;
+	failures: number;
+	passRate: number;
+	byKind: Record<ModelValidationKind, ModelValidationKindStats>;
+}
+
+/** Aggregated request and tool reliability for one provider/model selector. */
+export interface ModelHealthStats {
+	requests: number;
+	successes: number;
+	failures: number;
+	rateLimits: number;
+	contextOverflows: number;
+	toolCalls: number;
+	successfulToolCalls: number;
+	failedToolCalls: number;
+	lastSuccessAtMs: number | null;
+	cooldownUntilMs: number | null;
+}
+
+type ModelHealthRow = {
+	model_key: string;
+	requests: number;
+	successes: number;
+	failures: number;
+	rate_limits: number;
+	context_overflows: number;
+	tool_calls: number;
+	successful_tool_calls: number;
+	failed_tool_calls: number;
+	cooldown_until_ms: number;
+	last_success_at_ms: number;
+};
+
+type ModelHealthInsert =
+	| {
+			kind: "request";
+			modelKey: string;
+			success: boolean;
+			rateLimited: boolean;
+			contextOverflow: boolean;
+			atMs: number;
+	  }
+	| {
+			kind: "tool";
+			modelKey: string;
+			succeeded: boolean;
+			atMs: number;
+	  };
+
+type ModelValidationInsert = {
+	modelKey: string;
+	kind: ModelValidationKind;
+	passed: boolean;
+	atMs: number;
+};
+
+type ModelValidationRow = {
+	model_key: string;
+	validation_kind: string;
+	runs: number;
+	passes: number;
+	failures: number;
+	last_run_at_ms: number;
+};
+
 /** Row shape read from an `omp stats` messages table during backfill. */
 type StatsMessageRow = {
 	rowid: number;
@@ -212,12 +302,20 @@ type AgentConnection = {
 	listModelUsage: Statement;
 	upsertModelPerf: Statement;
 	listModelPerf: Statement;
+	upsertModelHealthRequest: Statement;
+	upsertModelHealthTool: Statement;
+	listModelHealth: Statement;
+	upsertModelValidation: Statement;
+	listModelValidation: Statement;
+	setModelCooldown: Statement;
+	getModelCooldown: Statement;
+	clearModelCooldown: Statement;
 	usage: Record<UsageKind, UsageStatements>;
 	authStore?: SqliteAuthCredentialStore;
 };
 
 /** Current agent.db schema version; bump when schema changes require migration. */
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 10;
 const SQLITE_NOW_EPOCH = "CAST(strftime('%s','now') AS INTEGER)";
 
 /** Singleton instances per database path */
@@ -246,6 +344,22 @@ export interface AgentStorageApi {
 	recordModelPerf(modelKey: string, sample: ModelPerfSample, serviceTier?: ServiceTier | null): Promise<void>;
 	/** Recency-weighted perf averages keyed by "provider/modelId". */
 	getModelPerf(): Map<string, ModelPerfStats>;
+	/** Record a completed or failed provider request without retaining prompt content. */
+	recordModelOutcome(modelKey: string, sample: ModelOutcomeSample): void;
+	/** Record a completed tool call against the model that issued it. */
+	recordModelToolOutcome(modelKey: string, succeeded: boolean): void;
+	/** Record the result of a deterministic test/typecheck/lint/build run against a model. */
+	recordModelValidationOutcome(modelKey: string, sample: ModelValidationSample): void;
+	/** Request, tool and deterministic validation evidence keyed by "provider/modelId". */
+	getModelHealth(): Promise<Map<string, ModelHealthStats>>;
+	/** Aggregated deterministic validation outcomes, separate from request/tool reliability. */
+	getModelValidationStats(): Promise<Map<string, ModelValidationStats>>;
+	/** Persist the selector's rate-limit cooldown across process restarts. */
+	setModelCooldown(modelKey: string, untilMs: number): void;
+	/** Read a future cooldown, or undefined after it expires; awaitable across worker RPC boundaries. */
+	getModelCooldown(modelKey: string): Promise<number | undefined>;
+	/** Clear a model's persisted cooldown after a successful response. */
+	clearModelCooldown(modelKey: string): void;
 	/** Claim a one-time notice across every process sharing the database. */
 	claimNotice(key: string, expiresAtMs: number): boolean;
 }
@@ -269,6 +383,10 @@ export class AgentStorage implements AgentStorageApi {
 	#perfBackfillChecked = false;
 	/** Coalesces per-turn perf samples into one deferred transaction off the turn's hot path. */
 	#perfDrain = new AsyncDrain<ModelPerfInsert>(MODEL_PERF_FLUSH_DELAY_MS, { unref: true });
+	/** Request/tool health writes share the existing agent.db and are batched off the turn hot path. */
+	#healthDrain = new AsyncDrain<ModelHealthInsert>(MODEL_PERF_FLUSH_DELAY_MS, { unref: true });
+	/** Deterministic validator outcomes are batched separately from request/tool reliability. */
+	#validationDrain = new AsyncDrain<ModelValidationInsert>(MODEL_PERF_FLUSH_DELAY_MS, { unref: true });
 	#closing = false;
 
 	private constructor(dbPath: string) {
@@ -347,6 +465,55 @@ ON CONFLICT(model_key) DO UPDATE SET
 				listModelPerf: prepare(
 					"SELECT model_key, samples, output_tokens, gen_ms, ttft_samples, ttft_ms FROM model_perf WHERE model_key IS NOT NULL",
 				),
+				upsertModelHealthRequest: prepare(
+					`INSERT INTO model_health
+						(model_key, requests, successes, failures, rate_limits, context_overflows, last_success_at_ms, updated_at_ms)
+						VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7)
+						ON CONFLICT(model_key) DO UPDATE SET
+						requests = (CASE WHEN model_health.requests >= ${MODEL_PERF_DECAY_AT} THEN model_health.requests * 0.5 ELSE model_health.requests END) + 1,
+						successes = (CASE WHEN model_health.requests >= ${MODEL_PERF_DECAY_AT} THEN model_health.successes * 0.5 ELSE model_health.successes END) + excluded.successes,
+						failures = (CASE WHEN model_health.requests >= ${MODEL_PERF_DECAY_AT} THEN model_health.failures * 0.5 ELSE model_health.failures END) + excluded.failures,
+						rate_limits = (CASE WHEN model_health.requests >= ${MODEL_PERF_DECAY_AT} THEN model_health.rate_limits * 0.5 ELSE model_health.rate_limits END) + excluded.rate_limits,
+						context_overflows = (CASE WHEN model_health.requests >= ${MODEL_PERF_DECAY_AT} THEN model_health.context_overflows * 0.5 ELSE model_health.context_overflows END) + excluded.context_overflows,
+						last_success_at_ms = MAX(model_health.last_success_at_ms, excluded.last_success_at_ms),
+						updated_at_ms = excluded.updated_at_ms`,
+				),
+				upsertModelHealthTool: prepare(
+					`INSERT INTO model_health
+						(model_key, tool_calls, successful_tool_calls, failed_tool_calls, updated_at_ms)
+						VALUES (?1, 1, ?2, ?3, ?4)
+						ON CONFLICT(model_key) DO UPDATE SET
+						tool_calls = (CASE WHEN model_health.tool_calls >= ${MODEL_PERF_DECAY_AT} THEN model_health.tool_calls * 0.5 ELSE model_health.tool_calls END) + 1,
+						successful_tool_calls = (CASE WHEN model_health.tool_calls >= ${MODEL_PERF_DECAY_AT} THEN model_health.successful_tool_calls * 0.5 ELSE model_health.successful_tool_calls END) + excluded.successful_tool_calls,
+						failed_tool_calls = (CASE WHEN model_health.tool_calls >= ${MODEL_PERF_DECAY_AT} THEN model_health.failed_tool_calls * 0.5 ELSE model_health.failed_tool_calls END) + excluded.failed_tool_calls,
+						updated_at_ms = excluded.updated_at_ms`,
+				),
+				listModelHealth: prepare(
+					"SELECT model_key, requests, successes, failures, rate_limits, context_overflows, tool_calls, successful_tool_calls, failed_tool_calls, cooldown_until_ms, last_success_at_ms FROM model_health WHERE model_key IS NOT NULL",
+				),
+				upsertModelValidation: prepare(
+					`INSERT INTO model_validation (model_key, validation_kind, runs, passes, failures, last_run_at_ms)
+						VALUES (?1, ?2, 1, ?3, ?4, ?5)
+						ON CONFLICT(model_key, validation_kind) DO UPDATE SET
+						runs = (CASE WHEN model_validation.runs >= ${MODEL_PERF_DECAY_AT} THEN model_validation.runs * 0.5 ELSE model_validation.runs END) + 1,
+						passes = (CASE WHEN model_validation.runs >= ${MODEL_PERF_DECAY_AT} THEN model_validation.passes * 0.5 ELSE model_validation.passes END) + excluded.passes,
+						failures = (CASE WHEN model_validation.runs >= ${MODEL_PERF_DECAY_AT} THEN model_validation.failures * 0.5 ELSE model_validation.failures END) + excluded.failures,
+						last_run_at_ms = MAX(model_validation.last_run_at_ms, excluded.last_run_at_ms)`,
+				),
+				listModelValidation: prepare(
+					"SELECT model_key, validation_kind, runs, passes, failures, last_run_at_ms FROM model_validation",
+				),
+				setModelCooldown: prepare(
+					`INSERT INTO model_health (model_key, cooldown_until_ms, updated_at_ms)
+						VALUES (?1, ?2, ?3)
+						ON CONFLICT(model_key) DO UPDATE SET
+						cooldown_until_ms = MAX(model_health.cooldown_until_ms, excluded.cooldown_until_ms),
+						updated_at_ms = excluded.updated_at_ms`,
+				),
+				getModelCooldown: prepare("SELECT cooldown_until_ms FROM model_health WHERE model_key = ?"),
+				clearModelCooldown: prepare(
+					"UPDATE model_health SET cooldown_until_ms = 0, updated_at_ms = ?2 WHERE model_key = ?1",
+				),
 				usage: {
 					command: this.#prepareUsageStatements(db, prepare, "command"),
 					hint: this.#prepareUsageStatements(db, prepare, "hint"),
@@ -416,6 +583,32 @@ CREATE TABLE IF NOT EXISTS model_perf (
 	ttft_ms REAL NOT NULL DEFAULT 0,
 	updated_at INTEGER NOT NULL DEFAULT (${SQLITE_NOW_EPOCH})
 );
+
+CREATE TABLE IF NOT EXISTS model_health (
+	model_key TEXT PRIMARY KEY,
+	requests REAL NOT NULL DEFAULT 0,
+	successes REAL NOT NULL DEFAULT 0,
+	failures REAL NOT NULL DEFAULT 0,
+	rate_limits REAL NOT NULL DEFAULT 0,
+	context_overflows REAL NOT NULL DEFAULT 0,
+	tool_calls REAL NOT NULL DEFAULT 0,
+	successful_tool_calls REAL NOT NULL DEFAULT 0,
+	failed_tool_calls REAL NOT NULL DEFAULT 0,
+	cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
+	last_success_at_ms INTEGER NOT NULL DEFAULT 0,
+	updated_at_ms INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS model_validation (
+	model_key TEXT NOT NULL,
+	validation_kind TEXT NOT NULL,
+	runs REAL NOT NULL DEFAULT 0,
+	passes REAL NOT NULL DEFAULT 0,
+	failures REAL NOT NULL DEFAULT 0,
+	last_run_at_ms INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (model_key, validation_kind)
+);
+CREATE INDEX IF NOT EXISTS idx_model_validation_last_run ON model_validation(last_run_at_ms);
 
 CREATE TABLE IF NOT EXISTS command_usage (
 	name TEXT PRIMARY KEY,
@@ -683,7 +876,11 @@ FROM model_usage_legacy
 		this.#closing = true;
 		if (!this.#active) return;
 		// Model-performance batches commit synchronously before statements finalize.
-		if (sqliteFileIdentity(this.#dbPath) === this.#active.identity) void this.#perfDrain.flush();
+		if (sqliteFileIdentity(this.#dbPath) === this.#active.identity) {
+			void this.#perfDrain.flush();
+			void this.#healthDrain.flush();
+			void this.#validationDrain.flush();
+		}
 		this.#detach(true);
 	}
 
@@ -886,6 +1083,193 @@ FROM model_usage_legacy
 			logger.warn("AgentStorage failed to read model perf", { error: String(error) });
 		}
 		return stats;
+	}
+
+	/**
+	 * Records request reliability without retaining provider error text, prompts, or response content.
+	 * The queued write is batched with other model telemetry and never blocks the request hot path.
+	 */
+	recordModelOutcome(modelKey: string, sample: ModelOutcomeSample): void {
+		if (!modelKey) return;
+		void this.#healthDrain
+			.push(
+				{
+					kind: "request",
+					modelKey,
+					success: sample.success === true,
+					rateLimited: sample.rateLimited === true,
+					contextOverflow: sample.contextOverflow === true,
+					atMs: Date.now(),
+				},
+				rows => this.#flushModelHealth(rows),
+			)
+			.catch(error => logger.warn("AgentStorage failed to queue model outcome", { modelKey, error: String(error) }));
+	}
+
+	/** Records a tool outcome against the model that emitted the corresponding tool call. */
+	recordModelToolOutcome(modelKey: string, succeeded: boolean): void {
+		if (!modelKey) return;
+		void this.#healthDrain
+			.push(
+				{ kind: "tool", modelKey, succeeded: succeeded === true, atMs: Date.now() },
+				rows => this.#flushModelHealth(rows),
+			)
+			.catch(error =>
+					logger.warn("AgentStorage failed to queue model tool outcome", { modelKey, error: String(error) }),
+				);
+	}
+
+	#flushModelHealth(rows: ModelHealthInsert[]): void {
+		try {
+			this.#db.transaction((batch: ModelHealthInsert[]) => {
+				for (const row of batch) {
+					if (row.kind === "request") {
+						this.#connection.upsertModelHealthRequest.run(
+							row.modelKey,
+							row.success ? 1 : 0,
+							row.success ? 0 : 1,
+							row.rateLimited ? 1 : 0,
+							row.contextOverflow ? 1 : 0,
+							row.success ? row.atMs : 0,
+							row.atMs,
+						);
+					} else {
+						this.#connection.upsertModelHealthTool.run(
+							row.modelKey,
+							row.succeeded ? 1 : 0,
+							row.succeeded ? 0 : 1,
+							row.atMs,
+						);
+					}
+				}
+			})(rows);
+		} catch (error) {
+			logger.warn("AgentStorage failed to persist model health", { error: String(error) });
+		}
+	}
+
+	/** Record one deterministic validator outcome without storing commands, output, or repository contents. */
+	recordModelValidationOutcome(modelKey: string, sample: ModelValidationSample): void {
+		if (!modelKey || !["test", "typecheck", "lint", "build"].includes(sample.kind)) return;
+		void this.#validationDrain.push(
+			{ modelKey, kind: sample.kind, passed: sample.passed === true, atMs: Date.now() },
+			rows => this.#flushModelValidation(rows),
+		);
+	}
+
+	#flushModelValidation(rows: ModelValidationInsert[]): void {
+		try {
+			this.#db.transaction((batch: ModelValidationInsert[]) => {
+				for (const row of batch) {
+					this.#connection.upsertModelValidation.run(
+						row.modelKey,
+						row.kind,
+						row.passed ? 1 : 0,
+						row.passed ? 0 : 1,
+						row.atMs,
+					);
+				}
+			})(rows);
+		} catch (error) {
+			logger.warn("AgentStorage failed to persist model validation", { error: String(error) });
+		}
+	}
+
+	/** Reads deterministic validation results separately from API availability and tool-call success. */
+	async getModelValidationStats(): Promise<Map<string, ModelValidationStats>> {
+		void this.#validationDrain.flush();
+		const result = new Map<string, ModelValidationStats>();
+		try {
+			for (const row of this.#connection.listModelValidation.all() as ModelValidationRow[]) {
+				if (!["test", "typecheck", "lint", "build"].includes(row.validation_kind)) continue;
+				const kind = row.validation_kind as ModelValidationKind;
+				let stats = result.get(row.model_key);
+				if (!stats) {
+					const empty = (): ModelValidationKindStats => ({ runs: 0, passes: 0, failures: 0, lastRunAtMs: null });
+					stats = {
+						runs: 0,
+						passes: 0,
+						failures: 0,
+						passRate: 0.5,
+						byKind: { test: empty(), typecheck: empty(), lint: empty(), build: empty() },
+					};
+					result.set(row.model_key, stats);
+				}
+				const bucket = stats.byKind[kind];
+				bucket.runs = row.runs;
+				bucket.passes = row.passes;
+				bucket.failures = row.failures;
+				bucket.lastRunAtMs = row.last_run_at_ms > 0 ? row.last_run_at_ms : null;
+				stats.runs += row.runs;
+				stats.passes += row.passes;
+				stats.failures += row.failures;
+			}
+			for (const stats of result.values()) {
+				stats.passRate = stats.runs > 0 ? stats.passes / stats.runs : 0.5;
+			}
+		} catch (error) {
+			logger.warn("AgentStorage failed to read model validation", { error: String(error) });
+		}
+		return result;
+	}
+
+	/**
+	 * Returns model reliability aggregates. Pending batched observations are synchronously
+	 * drained first, mirroring getModelPerf(), so adaptive selection sees this process's latest data.
+	 */
+	async getModelHealth(): Promise<Map<string, ModelHealthStats>> {
+		void this.#healthDrain.flush();
+		const health = new Map<string, ModelHealthStats>();
+		try {
+			for (const row of this.#connection.listModelHealth.all() as ModelHealthRow[]) {
+				health.set(row.model_key, {
+					requests: row.requests,
+					successes: row.successes,
+					failures: row.failures,
+					rateLimits: row.rate_limits,
+					contextOverflows: row.context_overflows,
+					toolCalls: row.tool_calls,
+					successfulToolCalls: row.successful_tool_calls,
+					failedToolCalls: row.failed_tool_calls,
+					lastSuccessAtMs: row.last_success_at_ms > 0 ? row.last_success_at_ms : null,
+					cooldownUntilMs: row.cooldown_until_ms > Date.now() ? row.cooldown_until_ms : null,
+				});
+			}
+		} catch (error) {
+			logger.warn("AgentStorage failed to read model health", { error: String(error) });
+		}
+		return health;
+	}
+
+	/** Persists the existing retry cooldown in the shared agent.db. */
+	setModelCooldown(modelKey: string, untilMs: number): void {
+		if (!modelKey || !Number.isFinite(untilMs)) return;
+		try {
+			this.#connection.setModelCooldown.run(modelKey, untilMs, Date.now());
+		} catch (error) {
+			logger.warn("AgentStorage failed to persist model cooldown", { modelKey, error: String(error) });
+		}
+	}
+
+	/** Returns a future cooldown timestamp; expired cooldowns are treated as absent. */
+	async getModelCooldown(modelKey: string): Promise<number | undefined> {
+		try {
+			const row = this.#connection.getModelCooldown.get(modelKey) as { cooldown_until_ms?: number } | undefined;
+			return row?.cooldown_until_ms && row.cooldown_until_ms > Date.now() ? row.cooldown_until_ms : undefined;
+		} catch (error) {
+			logger.warn("AgentStorage failed to read model cooldown", { modelKey, error: String(error) });
+			return undefined;
+		}
+	}
+
+	/** Clears a persisted cooldown after a successful response. */
+	clearModelCooldown(modelKey: string): void {
+		if (!modelKey) return;
+		try {
+			this.#connection.clearModelCooldown.run(modelKey, Date.now());
+		} catch (error) {
+			logger.warn("AgentStorage failed to clear model cooldown", { modelKey, error: String(error) });
+		}
 	}
 
 	/**

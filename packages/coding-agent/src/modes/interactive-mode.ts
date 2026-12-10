@@ -1658,6 +1658,33 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.session = session;
 		this.sessionManager = session.sessionManager;
 		this.settings = session.settings;
+		// Paid/usage-triggered model changes share the TUI's normal explicit
+		// confirmation surface. AgentSession wraps this in waitForUser(), so the
+		// active turn pauses while the operator decides; abort closes the dialog.
+		this.session.setUsageFallbackConfirmer(async (confirmation, signal) => {
+			const paidEscalation = confirmation.reason === "paid-escalation";
+			const lines = [
+				`Current model: ${confirmation.from}`,
+					`Fallback model: ${confirmation.to}`,
+					...(confirmation.remainingPercent === undefined
+						? []
+						: [`Reported remaining usage: ${confirmation.remainingPercent.toFixed(1)}%`]),
+					...(confirmation.budgetUsd === undefined
+						? []
+						: [`Session spend ceiling: ${confirmation.budgetUsd.toFixed(2)} USD`]),
+					...(confirmation.catalogRatesPerMillion === undefined
+						? []
+						: [
+							`Catalog rates per million tokens: input ${confirmation.catalogRatesPerMillion.input.toFixed(4)} USD; output ${confirmation.catalogRatesPerMillion.output.toFixed(4)} USD.`,
+							"Actual request cost depends on the number of input and output tokens.",
+						]),
+				];
+			return this.showHookConfirm(
+				paidEscalation ? "Allow paid model escalation?" : "Switch to fallback model?",
+				lines.join("\n"),
+				{ signal },
+			);
+		});
 		this.#ownsStartedUi = frame?.shell.host !== undefined;
 		this.#frame =
 			frame ??

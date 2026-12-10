@@ -134,7 +134,7 @@ import { resetYieldTurnState } from "../tools/yield";
 import { type EventBus, emitSubagentFrame } from "../utils/event-bus";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import { isMainThread } from "../thread/identity";
-import { runFollowUpTurnOnHome, runSubprocessPlaced } from "../thread/executor-routing";
+import { runFollowUpTurnOnHome, runSubprocessFromWorker, runSubprocessPlaced } from "../thread/executor-routing";
 import { existingSubagentWorkerPool, subagentWorkerPool } from "../thread/subagent-worker";
 import { buildNamedToolChoice } from "../utils/tool-choice";
 import type { WorkspaceTree } from "../workspace-tree";
@@ -5321,9 +5321,9 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 /**
  * Run a single agent. On the main thread with worker mode on, the pool places the whole run
  * on this thread or in a pooled subagent worker (the child session is homed where it runs),
- * by how many subagents run at once; otherwise — worker mode off, or already inside a
- * worker, so nested spawns stay in their worker — it runs on this thread. Worker mode is
- * read from `options.settings`; a call without settings runs here.
+ * by how many subagents run at once. New spawns from an existing worker re-enter main's
+ * process-wide placement policy; follow-up turns remain pinned to their session's home.
+ * With worker mode unavailable, or without settings, the run stays on its calling thread.
  */
 export async function runSubprocess(options: ExecutorOptions): Promise<SingleResult> {
 	// A server-scoped manager view never leaves its thread: the run carries the process manager plus the scope as data.
@@ -5333,22 +5333,28 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 			options = { ...options, mcpManager: manager, mcpServers: intersectMCPServers(options.mcpServers, servers) };
 		}
 	}
-	const pool = isMainThread() && options.settings ? subagentWorkerPool(options.settings) : undefined;
-	return pool ? runSubprocessPlaced(pool, options, runSubprocessOnThisThread) : runSubprocessOnThisThread(options);
+	const onMain = isMainThread();
+	const pool = onMain && options.settings ? subagentWorkerPool(options.settings) : undefined;
+	if (pool) return runSubprocessPlaced(pool, options, runSubprocessOnThisThread);
+	if (!onMain && options.settings) return runSubprocessFromWorker(subagentRunRequest(options));
+	return runSubprocessOnThisThread(options);
 }
 
 /** A routed {@link runSubprocess} call as it crosses into a worker. */
 export interface SubagentRunRequest {
-	/** The caller's options, after `bridgeIntegrationOptions`. */
+	/** Caller options; main applies integration bridges before forwarding to a different worker. */
 	readonly options: ExecutorOptions;
 	/** Root compaction thresholds tagged on `options.settings` (a symbol property, which never crosses). */
 	readonly rootThresholds: RootCompactionThresholds | undefined;
 }
 
 /** Package `options` for a worker, carrying what the settings' symbol tag holds explicitly. */
-export function subagentRunRequest(options: ExecutorOptions): SubagentRunRequest {
+export function subagentRunRequest(
+	options: ExecutorOptions,
+	rootThresholds?: RootCompactionThresholds,
+): SubagentRunRequest {
 	const settings: SubagentChainSettings | undefined = options.settings;
-	return { options, rootThresholds: settings?.[kRootCompactionThresholds] };
+	return { options, rootThresholds: rootThresholds ?? settings?.[kRootCompactionThresholds] };
 }
 
 /** Worker entry of a routed run: re-tag the settings mirror, then run here. */
