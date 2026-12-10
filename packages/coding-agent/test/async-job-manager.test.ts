@@ -152,6 +152,31 @@ describe("AsyncJobManager", () => {
 		}
 	});
 
+	test("does not dispatch an owner request until the worker activates its local mapping", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 0 });
+		let callbackCalled = false;
+		try {
+			const requestId = manager.requestWorkSlot(
+				"pool-delayed-activation",
+				"Main",
+				1,
+				() => {
+					callbackCalled = true;
+				},
+				"worker-a",
+			);
+			await scheduler.yield();
+			expect(callbackCalled).toBe(false);
+			expect(manager.availableSlots).toBe(1);
+			expect(manager.activateWorkSlotRequest(requestId, "worker-b")).toBe(false);
+			expect(manager.activateWorkSlotRequest(requestId, "worker-a")).toBe(true);
+			await waitForCondition(() => callbackCalled);
+			await waitForCondition(() => manager.availableSlots === 1);
+		} finally {
+			await manager.dispose();
+		}
+	});
+
 	test("auto-releases a root work-slot reservation when its callback does not consume it", async () => {
 		const manager = new AsyncJobManager({ maxRunningJobs: 1, retentionMs: 0 });
 		const granted = Promise.withResolvers<string>();
