@@ -769,18 +769,21 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const limit = Number.isFinite(poolLimit)
 			? Math.max(1, Math.floor(poolLimit))
 			: Number.MAX_SAFE_INTEGER;
-		let pool = this.#workSlotPools.get(poolId);
+		// Names are only unique inside a worker-local WorkPoolRegistry. Include
+		// the RPC owner key so two threads can safely create the same pool name.
+		const poolKey = `${ownerKey}\0${poolId}`;
+		let pool = this.#workSlotPools.get(poolKey);
 		if (!pool) {
 			pool = { ownerId, limit, active: 0, pending: [] };
-			this.#workSlotPools.set(poolId, pool);
-			this.#workSlotPoolOrder.push(poolId);
+			this.#workSlotPools.set(poolKey, pool);
+			this.#workSlotPoolOrder.push(poolKey);
 		} else if (pool.ownerId !== ownerId) {
 			throw new Error(`Work slot pool "${poolId}" is already owned by another session`);
 		} else {
 			pool.limit = limit;
 		}
 		const id = `work-slot-request-${this.#nextWorkSlotRequest++}`;
-		const request: WorkSlotRequest = { id, poolId, ownerId, ownerKey, onGranted, status: "queued" };
+		const request: WorkSlotRequest = { id, poolId: poolKey, ownerId, ownerKey, onGranted, status: "queued" };
 		this.#workSlotRequests.set(id, request);
 		pool.pending.push(id);
 		this.#scheduleWorkSlotDispatch();
