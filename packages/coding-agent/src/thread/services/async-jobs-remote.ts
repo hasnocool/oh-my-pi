@@ -260,6 +260,7 @@ export class RemoteAsyncJobManager
 		atCapacity: "get",
 		availableSlots: "get",
 		requestWorkSlot: "callSync",
+		activateWorkSlotRequest: "callSync",
 		cancelWorkSlotRequest: "callSync",
 		releaseWorkSlotReservation: "callSync",
 		latestGeneration: "get",
