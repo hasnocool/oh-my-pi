@@ -14,6 +14,7 @@ import { RpcLink, type RpcFrame, type RpcMethod } from "../../src/thread/rpc";
 
 interface BenchTaskOptions {
 	id: string;
+	producerId: string;
 	delayMs: number;
 	nestedDepth: number;
 	nestedFanout: number;
@@ -21,6 +22,7 @@ interface BenchTaskOptions {
 
 interface BenchReport {
 	id: string;
+	producerId: string;
 	workerId: string;
 	durationMs: number;
 	busyMs: number;
@@ -63,9 +65,10 @@ function isInit(value: unknown): value is SubagentWorkerInit {
 	);
 }
 
-function reportSnapshot(id: string, startedAt: number, children: BenchReport[]): BenchReport {
+function reportSnapshot(id: string, producerId: string, startedAt: number, children: BenchReport[]): BenchReport {
 	return {
 		id,
+		producerId,
 		workerId,
 		durationMs: performance.now() - startedAt,
 		busyMs: busyMs + (activeRuns > 0 ? performance.now() - busySince : 0),
@@ -117,6 +120,7 @@ async function runTask(request: SubagentRunRequest): Promise<SingleResult> {
 			const childOptions: BenchTaskOptions = {
 				...options,
 				id: childId,
+				producerId: options.producerId,
 				nestedDepth: options.nestedDepth - 1,
 			};
 			const childRequest: SubagentRunRequest = {
@@ -133,7 +137,7 @@ async function runTask(request: SubagentRunRequest): Promise<SingleResult> {
 		activeRuns--;
 		if (activeRuns === 0) busyMs += performance.now() - busySince;
 	}
-	return resultFor(reportSnapshot(options.id, startedAt, children));
+	return resultFor(reportSnapshot(options.id, options.producerId, startedAt, children));
 }
 
 let link: RpcLink<BenchWorkerApi, SubagentMainApi> | undefined;
