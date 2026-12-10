@@ -169,6 +169,7 @@ export type AsyncJobManagerProtocol = {
 		[poolId: string, ownerId: string, poolLimit: number, onGranted: WireCallback<[reservationId: string]>],
 		string
 	>;
+	activateWorkSlotRequest: RpcMethod<[requestId: string], boolean>;
 	cancelWorkSlotRequest: RpcMethod<[requestId: string], boolean>;
 	releaseWorkSlotReservation: RpcMethod<[reservationId: string], boolean>;
 	onJobsChanged: RpcMethod<[listener: WireCallback<[]>, ids: readonly string[] | undefined], WireUnsubscribe>;
