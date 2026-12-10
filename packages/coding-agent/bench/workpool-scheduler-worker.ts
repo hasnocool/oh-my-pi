@@ -149,7 +149,7 @@ function start(init: SubagentWorkerInit): void {
 	setCurrentThreadId(init.threadId);
 	const workerLink = new RpcLink<BenchWorkerApi, SubagentMainApi>(
 		{
-			send: frame => port!.postMessage(frame),
+			send: frame => port.postMessage(frame),
 			listen: handler => {
 				frameHandler = handler;
 				return () => {
