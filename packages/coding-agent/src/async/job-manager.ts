@@ -771,9 +771,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const limit = Number.isFinite(poolLimit)
 			? Math.max(1, Math.floor(poolLimit))
 			: Number.MAX_SAFE_INTEGER;
-		// Names are only unique inside a worker-local WorkPoolRegistry. Include
-		// the RPC owner key so two threads can safely create the same pool name.
-		const poolKey = `${ownerKey}\0${poolId}`;
+		// Names are unique only inside one thread's WorkPoolRegistry and one
+		// session owner. Include both identities so equal names never collide.
+		const poolKey = `${ownerKey}\0${ownerId}\0${poolId}`;
 		let pool = this.#workSlotPools.get(poolKey);
 		if (!pool) {
 			pool = { ownerId, limit, active: 0, pending: [] };
