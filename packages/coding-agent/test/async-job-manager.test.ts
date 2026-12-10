@@ -91,6 +91,23 @@ const STALE_ASYNC_RESULT = yieldQueueStaleMessage("async-result");
 const DELIVERY_FAILED = "Async job completion delivery failed";
 const STRUCTURED = { source: "caller", mode: "permissive", status: "valid", data: { count: 7 } } as const;
 
+/** Mirrors the WorkPool's request/register-local-state/activate handoff. */
+function requestWorkSlot(
+	manager: AsyncJobManager,
+	poolId: string,
+	ownerId: string,
+	poolLimit: number,
+	onGranted: (reservationId: string) => void | Promise<void>,
+	ownerKey = "main",
+): string {
+	const requestId = manager.requestWorkSlot(poolId, ownerId, poolLimit, onGranted, ownerKey);
+	if (!manager.activateWorkSlotRequest(requestId, ownerKey)) {
+		manager.cancelWorkSlotRequest(requestId, ownerKey);
+		throw new Error(`Could not activate work-slot request ${requestId}`);
+	}
+	return requestId;
+}
+
 describe("AsyncJobManager", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -102,7 +119,7 @@ describe("AsyncJobManager", () => {
 		const b = Promise.withResolvers<void>();
 		const grants: string[] = [];
 		try {
-			manager.requestWorkSlot(
+			requestWorkSlot(manager,
 				"same-name",
 				"Main",
 				1,
@@ -112,7 +129,7 @@ describe("AsyncJobManager", () => {
 				},
 				"worker-a",
 			);
-			manager.requestWorkSlot(
+			requestWorkSlot(manager,
 				"same-name",
 				"Main",
 				1,
@@ -140,7 +157,7 @@ describe("AsyncJobManager", () => {
 		const granted = Promise.withResolvers<string>();
 		let requestReturned = false;
 		try {
-			manager.requestWorkSlot("pool-unused", "Main", 1, reservationId => {
+			requestWorkSlot(manager,"pool-unused", "Main", 1, reservationId => {
 				expect(requestReturned).toBe(true);
 				granted.resolve(reservationId);
 			});
@@ -163,7 +180,7 @@ describe("AsyncJobManager", () => {
 				await blocker.promise;
 				return "released";
 			});
-			manager.requestWorkSlot(
+			requestWorkSlot(manager,
 				"pool-worker-exit",
 				"Main",
 				1,
@@ -188,7 +205,7 @@ describe("AsyncJobManager", () => {
 		const callbackStarted = Promise.withResolvers<string>();
 		const callbackGate = Promise.withResolvers<void>();
 		try {
-			manager.requestWorkSlot(
+			requestWorkSlot(manager,
 				"pool-worker-exit-reserved",
 				"Main",
 				1,
@@ -217,7 +234,7 @@ describe("AsyncJobManager", () => {
 		const finish = Promise.withResolvers<void>();
 		const registered = Promise.withResolvers<string>();
 		try {
-			manager.requestWorkSlot("pool-job-transfer", "Main", 1, reservationId => {
+			requestWorkSlot(manager,"pool-job-transfer", "Main", 1, reservationId => {
 				const jobId = manager.register(
 					"task",
 					"reserved-work",
@@ -253,19 +270,19 @@ describe("AsyncJobManager", () => {
 		);
 		const grants: string[] = [];
 		try {
-			manager.requestWorkSlot("pool-a", "Main", 2, async () => {
+			requestWorkSlot(manager,"pool-a", "Main", 2, async () => {
 				grants.push("a1");
 				await gates.get("a1")!.promise;
 			});
-			manager.requestWorkSlot("pool-a", "Main", 2, async () => {
+			requestWorkSlot(manager,"pool-a", "Main", 2, async () => {
 				grants.push("a2");
 				await gates.get("a2")!.promise;
 			});
-			manager.requestWorkSlot("pool-b", "Main", 2, async () => {
+			requestWorkSlot(manager,"pool-b", "Main", 2, async () => {
 				grants.push("b1");
 				await gates.get("b1")!.promise;
 			});
-			manager.requestWorkSlot("pool-b", "Main", 2, async () => {
+			requestWorkSlot(manager,"pool-b", "Main", 2, async () => {
 				grants.push("b2");
 				await gates.get("b2")!.promise;
 			});
@@ -298,7 +315,7 @@ describe("AsyncJobManager", () => {
 		const blocker = Promise.withResolvers<void>();
 		let pendingCallbackCalled = false;
 		try {
-			manager.requestWorkSlot(
+			requestWorkSlot(manager,
 				"pool-owned-reservation",
 				"Main",
 				1,
@@ -319,7 +336,7 @@ describe("AsyncJobManager", () => {
 				await blocker.promise;
 				return "released";
 			});
-			const requestId = manager.requestWorkSlot(
+			const requestId = requestWorkSlot(manager,
 				"pool-owned-pending",
 				"Main",
 				1,
