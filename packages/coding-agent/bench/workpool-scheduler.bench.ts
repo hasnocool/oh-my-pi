@@ -252,7 +252,7 @@ async function runWorkerCount(config: {
 				);
 			}
 
-			const taskCountsByWorker = new Map(pool.workers().map(worker => [worker.threadId, 0]));
+			const taskCountsByWorker = new Map(pool.workers().map(worker => [String(worker.threadId), 0] as const));
 			const taskCountsByProducer = new Map(
 				Array.from({ length: producerCount }, (_, index) => [`producer-${index + 1}`, 0] as const),
 			);
