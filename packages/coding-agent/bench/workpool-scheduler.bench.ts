@@ -248,7 +248,8 @@ async function runWorkerCount(config: {
 			const expectedNested = expectedNestedTasks(rootTasks);
 			if (nestedCount !== expectedNested || nestedRpcCalls !== expectedNested) {
 				throw new Error(
-					`Nested tasks mismatch at ${workerCount} workers: reports=${nestedCount}, rpc=${nestedRpcCalls}, expected=${expectedNested}`,
+					`Nested task mismatch at ${workerCount} workers: reports=${nestedCount}, rpc=${nestedRpcCalls}, ` +
+						`expected=${expectedNested}`,
 				);
 			}
 
@@ -307,7 +308,9 @@ async function runWorkerCount(config: {
 				workerBusyMs: Number(totalBusyMs.toFixed(2)),
 				workerIdleMs: Number(idleMs.toFixed(2)),
 				workerUtilizationPct: Number(((totalBusyMs / capacityMs) * 100).toFixed(2)),
-				averageTaskLatencyMs: Number((taskDurations.reduce((sum, value) => sum + value, 0) / taskDurations.length).toFixed(2)),
+				averageTaskLatencyMs: Number(
+					(taskDurations.reduce((sum, value) => sum + value, 0) / taskDurations.length).toFixed(2),
+				),
 				p95TaskLatencyMs: Number(percentile(taskDurations, 0.95).toFixed(2)),
 				workerFairnessJain: Number(jainIndex(workerTaskCounts).toFixed(4)),
 				producerFairnessJain: Number(jainIndex(producerTaskCounts).toFixed(4)),
@@ -325,7 +328,9 @@ async function runWorkerCount(config: {
 		const throughput = roundMetrics.map(metric => Number(metric.throughputTasksPerSecond));
 		const utilization = roundMetrics.map(metric => Number(metric.workerUtilizationPct));
 		console.log(
-			`SUMMARY workers=${workerCount} throughput_median=${percentile(throughput, 0.5).toFixed(2)} tasks/s utilization_median=${percentile(utilization, 0.5).toFixed(2)}% rounds=${rounds}`,
+			`SUMMARY workers=${workerCount} ` +
+				`throughput_median=${percentile(throughput, 0.5).toFixed(2)} tasks/s ` +
+				`utilization_median=${percentile(utilization, 0.5).toFixed(2)}% rounds=${rounds}`,
 		);
 	} finally {
 		pool.dispose();
