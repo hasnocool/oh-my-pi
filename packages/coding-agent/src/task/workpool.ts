@@ -328,13 +328,13 @@ export class WorkPool {
 	#requestDispatch(items: WorkPoolItem[], agent?: WorkPoolAgent): void {
 		const manager = this.session.asyncJobManager;
 		if (!manager || this.closed || items.length === 0) return;
-		let requestId: string | undefined;
+		let requestId = "";
 		try {
 			requestId = manager.requestWorkSlot(
 				this.name,
 				this.ownerId,
 				this.limit(),
-				reservationId => this.#onWorkSlotGranted(requestId!, reservationId),
+				reservationId => this.#onWorkSlotGranted(requestId, reservationId),
 			);
 			// Install the local mapping before allowing the root to dispatch a
 			// grant callback back across the worker RPC link.
@@ -344,7 +344,7 @@ export class WorkPool {
 				throw new ToolError(`workpool ${this.name}: root scheduler refused request activation`);
 			}
 		} catch (error) {
-			if (requestId) {
+			if (requestId.length > 0) {
 				this.#dispatchRequests.delete(requestId);
 				manager.cancelWorkSlotRequest(requestId);
 			}
