@@ -9,6 +9,11 @@ on:
          - "scripts/**"
          - ".omp/tools/**"
          - ".omp/tests/**"
+         # Runtime-discovered agent definitions, skills, and config profiles
+         # affect agent behavior even when no TypeScript source changes.
+         - ".omp/agents/**"
+         - ".omp/skills/**"
+         - ".omp/profiles/**"
          - "bazel/**"
          - "MODULE.bazel"
          - "MODULE.bazel.lock"
@@ -43,6 +48,11 @@ on:
          - "scripts/**"
          - ".omp/tools/**"
          - ".omp/tests/**"
+         # Runtime-discovered agent definitions, skills, and config profiles
+         # affect agent behavior even when no TypeScript source changes.
+         - ".omp/agents/**"
+         - ".omp/skills/**"
+         - ".omp/profiles/**"
          - "bazel/**"
          - "MODULE.bazel"
          - "MODULE.bazel.lock"
