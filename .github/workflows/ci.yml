@@ -10,7 +10,8 @@ on:
          - ".omp/tools/**"
          - ".omp/tests/**"
          # Runtime-discovered agent definitions, skills, and config profiles
-         # affect agent behavior even when no TypeScript source changes.
+         # are executable configuration: a change must schedule the same Bun
+         # checks as source changes, even when no TypeScript file was touched.
          - ".omp/agents/**"
          - ".omp/skills/**"
          - ".omp/profiles/**"
