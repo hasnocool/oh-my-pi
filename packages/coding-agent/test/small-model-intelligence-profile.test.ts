@@ -38,6 +38,7 @@ import {
 	cfgTaskWorkerThreads,
 } from "../src/task/settings";
 import { cfgAstGrepEnabled } from "../src/tools/settings";
+import { cfgTtsrBuiltinRules, cfgTtsrEnabled } from "../src/export/ttsr-settings";
 
 const repoRoot = path.resolve(import.meta.dir, "..", "..", "..");
 const profilePath = path.join(repoRoot, ".omp", "profiles", "small-model-intelligence.yml");
@@ -82,6 +83,8 @@ describe("Small-Model Intelligence profile", () => {
 
 			expect(cfgEditMode.get(settings)).toBe("hashline");
 			expect(cfgAstGrepEnabled.get(settings)).toBe(true);
+			expect(cfgTtsrEnabled.get(settings)).toBe(true);
+			expect(cfgTtsrBuiltinRules.get(settings)).toBe(true);
 			expect(cfgEvalPy.get(settings)).toBe(true);
 			expect(cfgEvalJs.get(settings)).toBe(true);
 			expect(cfgPythonKernelMode.get(settings)).toBe("session");
