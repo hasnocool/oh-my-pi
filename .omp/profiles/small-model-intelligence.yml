@@ -43,8 +43,6 @@ astGrep:
 eval:
   py: true
   js: true
-  tools:
-    enabled: true
 
 python:
   kernelMode: session
