@@ -2,6 +2,8 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { resolveRoleChain } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	cfgAdvisorEnabled,
@@ -62,6 +64,29 @@ describe("Small-Model Intelligence profile", () => {
 				task: "@slow",
 				advisor: "@slow",
 			});
+
+			// Bind the profile's @slow aliases to one deterministic model and verify the
+			// application's role resolver selects that model for each configured role.
+			const slowModel = buildModel({
+				id: "profile-slow-model",
+				name: "Profile slow model",
+				api: "openai-completions",
+				provider: "profile-fixture",
+				baseUrl: "https://profile-fixture.invalid",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 16_384,
+				maxTokens: 2_048,
+			});
+			const roleSettings = settings.overlay({
+				modelRoles: { ...settings.getModelRoles(), slow: "profile-fixture/profile-slow-model" },
+			});
+			for (const role of ["plan", "task", "advisor"]) {
+				expect(resolveRoleChain(role, roleSettings, [slowModel]).map(candidate => candidate.model)).toEqual([
+					slowModel,
+				]);
+			}
 
 			expect(cfgAdvisorEnabled.get(settings)).toBe(true);
 			expect(cfgAdvisorReviewMode.get(settings)).toBe("turn");
