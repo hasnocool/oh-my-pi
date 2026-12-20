@@ -1,0 +1,73 @@
+# Opt-in profile for making small chat models more effective as coding agents.
+# Load with:
+#   omp --config .omp/profiles/small-model-intelligence.yml
+#
+# No provider/model IDs are hard-coded. Pass --model, --smol, and --slow for
+# the models available on the current machine/account.
+
+modelRoles:
+  # Planning, task setup, and independent review use the configured strong role.
+  # task.prewalk hands implementation to @smol at the first edit/write.
+  plan: "@slow"
+  task: "@slow"
+  advisor: "@slow"
+
+advisor:
+  enabled: true
+  reviewMode: turn
+  reviewInterval: 1
+  maxNotesPerUpdate: 3
+
+task:
+  eager: always
+  batch: true
+  structured: true
+  enableEffort: true
+  enableLsp: true
+  prewalk: true
+  completionProbe: true
+  maxConcurrency: 4
+  workerThreads: 4
+  isolation:
+    enabled: true
+    # Keep worker changes reviewable; apply/merge them deliberately.
+    apply: false
+    merge: patch
+
+edit:
+  mode: hashline
+
+astGrep:
+  enabled: true
+
+eval:
+  py: true
+  js: true
+  tools:
+    enabled: true
+
+python:
+  kernelMode: session
+
+ttsr:
+  enabled: true
+  builtinRules: true
+
+memory:
+  backend: mnemopi
+
+mnemopi:
+  scoping: per-project
+  autoRecall: true
+  autoRetain: true
+  # Keep memory useful without crowding small model context windows.
+  recallLimit: 6
+  injectionTokenLimit: 2000
+  polyphonicRecall: true
+  enhancedRecall: true
+  proactiveLinking: true
+
+autolearn:
+  enabled: true
+  # Keep lesson capture user-steered; do not launch an extra capture turn automatically.
+  autoContinue: false
